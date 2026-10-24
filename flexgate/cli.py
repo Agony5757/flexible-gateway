@@ -313,7 +313,12 @@ def _print_usage_summary(usage: dict, time_format: str) -> None:
             if quota is not None and (quota.plan or quota.five_hour or quota.weekly):
                 rows.append((r, key, quota.plan or "—", quota.five_hour, quota.weekly, None))
             else:
-                detail = r.method if r.ok else (r.lines[0] if r.lines else r.method)
+                if quota is not None and quota.balance:
+                    detail = f"balance {quota.balance}"
+                elif r.ok:
+                    detail = r.method
+                else:
+                    detail = r.lines[0] if r.lines else r.method
                 rows.append((r, key, None, None, None, detail))
         key_w = max(len(row[1]) for row in rows)
         plan_w = max((len(row[2]) for row in rows if row[2] is not None), default=0)

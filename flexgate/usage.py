@@ -29,16 +29,18 @@ queries it with the provider's own API key:
 * DeepSeek  → GET {origin}/user/balance
               (officially documented endpoint; reports the prepaid
               pay-as-you-go balance — topped-up plus granted — per
-              currency. A balance is not a windowed quota, so like
-              LiteLLM it stays in the raw lines only)
+              currency. A balance is not a windowed quota, so there are
+              no 5h/weekly windows; the total per currency is normalized
+              into ``QuotaInfo.balance`` and shown in the unified summary)
 * anything else (e.g. Xiaomi MiMo, which has no key-based usage API)
             → minimal chat probe: POST /v1/messages with input "hi" and
               max_tokens=128 to verify the key can still serve requests
 
 Alongside the human-readable ``lines``, every adapter fills a normalized
 ``QuotaInfo`` (plan name + 5-hour/weekly ``WindowQuota`` with remaining
-percent and reset epoch) so the CLI can render one unified summary and
-``--json`` consumers get structured fields. Data a platform did not report
+percent and reset epoch, plus a ``balance`` text for prepaid credit) so
+the CLI can render one unified summary and ``--json`` consumers get
+structured fields. Data a platform did not report
 (the "?" cases) stays None: an unknown balance is displayed as 0% and an
 unknown reset time means no countdown is active.
 """
@@ -96,6 +98,10 @@ class QuotaInfo:
     plan: str | None = None
     five_hour: WindowQuota | None = None
     weekly: WindowQuota | None = None
+    # Pay-as-you-go balance text (e.g. "489.61 CNY") — DeepSeek-style prepaid
+    # credit, not a windowed quota; shown in the unified summary next to the
+    # key instead of the method name.
+    balance: str | None = None
 
 
 @dataclass
@@ -507,6 +513,7 @@ async def _usage_deepseek(
     if err:
         return [], None, err
     lines: list[str] = []
+    balances: list[str] = []
     if not data.get("is_available"):
         lines.append("NO balance available for API calls")
     for info in data.get("balance_infos", []):
@@ -517,7 +524,9 @@ async def _usage_deepseek(
             f"(topped-up {info.get('topped_up_balance', '?')}, "
             f"granted {info.get('granted_balance', '?')})"
         )
-    return lines or ["no balance data"], None, None
+        balances.append(f"{info.get('total_balance', '?')} {info.get('currency', '?')}")
+    quota = QuotaInfo(balance=" · ".join(balances)) if data.get("is_available") and balances else None
+    return lines or ["no balance data"], quota, None
 
 
 async def _usage_kimi(
@@ -816,6 +825,7 @@ def result_to_dict(result: UsageResult, *, verbose: bool = False, now: float | N
         "method": result.method,
         "adapter_error": result.adapter_error,
         "plan": quota.plan if quota else None,
+        "balance": quota.balance if quota else None,
         "five_hour": window(quota.five_hour) if quota else None,
         "weekly": window(quota.weekly) if quota else None,
     }
