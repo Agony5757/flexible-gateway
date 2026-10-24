@@ -25,8 +25,8 @@ server:
   port: 8765
 
 providers:
-  zai:                            # GLM 个人版 key，走 z.ai 端点
-    base_url: "https://api.z.ai/api/anthropic"
+  zhipu:                          # GLM 个人版 key（z.ai 端点同体系，base_url 可换）
+    base_url: "https://open.bigmodel.cn/api/anthropic"
     api_keys:
       - "your-glm-personal-api-key"
   minimax:
@@ -37,10 +37,6 @@ providers:
       - key: "your-minimax-api-key-2"
         note: "备用账号"
       - "your-minimax-api-key-3"   # 纯字符串写法（无备注）
-  zhipu:                          # 同一把 GLM 个人版 key 也可走智谱端点（同一账号体系）
-    base_url: "https://open.bigmodel.cn/api/anthropic"
-    api_keys:
-      - "your-glm-personal-api-key"
   zhipu-team:                     # GLM 团队版 key
     base_url: "https://open.bigmodel.cn/api/anthropic"
     api_keys:
@@ -48,13 +44,6 @@ providers:
         note: "队友名"
         organization: "org-XXXXXXXX"  # GLM 团队版 key：组织/项目 ID
         project: "proj_XXXXXXXX"      # （flexgate usage 查团队套餐额度用）
-  zai-team:                       # 团队版 key 同样可用于 z.ai 端点
-    base_url: "https://api.z.ai/api/anthropic"
-    api_keys:
-      - key: "your-glm-team-api-key"
-        note: "队友名"
-        organization: "org-XXXXXXXX"
-        project: "proj_XXXXXXXX"
 
 claude_settings:
   default_opus_model: "claude-opus-4-7"
@@ -69,12 +58,12 @@ claude_settings:
 #     end: "06:00"
 #     routes:
 #       - pattern: "^claude-sonnet"
-#         provider: zai
+#         provider: zhipu
 #         model: "glm-5.1"
 
 routes:                          # 从上到下匹配，首个命中生效
   - pattern: "^claude-opus"
-    provider: zai
+    provider: zhipu
     model: "glm-5.1"            # 可选，发给 provider 的实际模型名
   - pattern: "^claude-sonnet"
     provider: minimax

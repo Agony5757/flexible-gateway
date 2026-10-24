@@ -16,7 +16,7 @@
 | GLM 个人版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit`（Authorization 直接带 key） | 未公开文档、但 z.ai 官方 coding 插件在用的接口，返回各窗口已用百分比与重置时间。z.ai 和智谱（bigmodel.cn）是同一账号体系，**两个端点都响应**此接口。仅对 GLM Coding Plan 个人订阅有效：按量付费 key 或团队 key 会返回"当前用户不存在coding plan"并退化为 probe（团队 key 需在条目上配 `organization`/`project`） |
 | GLM 团队版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit?type=2`，带 `bigmodel-organization`/`bigmodel-project` 头（取自 key 条目的 `organization`/`project` 字段） | 同一 monitor 接口的团队版变体，返回 5 小时/每周窗口的积分用量（绝对值 + 百分比 + 重置时间）；另查 `querySubscribeDetail` 显示套餐名与有效期。**两个端点都响应**；key 条目未配 `organization`/`project` 时按个人版 key 处理 |
 | USTC（api.llm.ustc.edu.cn，LiteLLM） | `GET /key/info`（Bearer 认证） | LiteLLM proxy 自带的 key 信息接口，返回 spend / max_budget / 限速等 |
-| DeepSeek（api.deepseek.com） | `GET /user/balance`（Bearer 认证） | 官方文档接口，返回预付费账户余额（总额 = 充值余额 + 未过期赠金，按 CNY/USD 分别列出）；查询本身不消耗余额。余额不属于窗口配额，统一摘要中只显示方法名，具体金额见 `--verbose` / `--json --verbose` |
+| DeepSeek（api.deepseek.com） | `GET /user/balance`（Bearer 认证） | 官方文档接口，返回预付费账户余额（总额 = 充值余额 + 未过期赠金，按 CNY/USD 分别列出）；查询本身不消耗余额。余额不属于窗口配额，统一摘要在 key 旁直接显示总额（如 `balance 489.61 CNY`），充值/赠金明细见 `--verbose` |
 | 小米 MiMo（token-plan-cn.xiaomimimo.com） | **无 key 可用的官方接口**（控制台内部接口需要浏览器 cookie，不采用） | 退化为 minimal probe |
 | 其他/未知平台 | minimal chat probe | 发一条输入 `"hi"`、`max_tokens=128` 的最小 `/v1/messages` 请求，验证 key 是否还能正常服务（会消耗极少量额度） |
 
@@ -31,9 +31,11 @@
 
 ```text
 Usage (timeout 15s per key)
-  zai
+  zhipu
     ✓ #1 cbc4***sL7n [main]  plan pro   5h 88% · 4h 36m   weekly 81% · 6d 16h 15m
     ✓ #2 302b***RLBh [gsj]   plan max   5h 100% · —   weekly 99% · 6d 17h 46m
+  deepseek
+    ✓ #1 sk-c***9e13 [official]  balance 489.61 CNY
   ustc
     ✗ #1 sk-G***jJYg  LiteLLM /key/info failed (ConnectError: ); probe: ConnectError:
 ```
@@ -45,8 +47,8 @@ Usage (timeout 15s per key)
   - `dhm`（默认）：`4d 4h 23m` / `2h 47m` / `23m`
   - `hours`：`52.1h`
   - `minutes`：`3125m`
-- 无窗口配额的 key（probe / 缓存失败 / 仅余额型接口如 DeepSeek、LiteLLM）
-  只显示一行方法或错误摘要。
+- 无窗口配额的 key 只显示一行文本：probe / 缓存失败 / LiteLLM 显示方法
+  或错误摘要；余额型平台（DeepSeek）显示 `balance 489.61 CNY`。
 
 ### "?" 值的语义
 
@@ -122,6 +124,8 @@ Usage (timeout 15s per key)
 
 - 字段语义与统一摘要一致：余额未知 → `remaining_percent: 0.0`；
   重置时间未知 → `remaining_seconds`/`reset_at` 为 `null`。
+- DeepSeek 的余额在顶层 `balance` 字段（如 `"487.77 CNY"`，多币种以
+  ` · ` 连接）。
 - 平台额外信息保留在 `window_hours`（如 5.0）和 `used`（原始用量文本）。
 - key 一律掩码显示，永不输出明文。
 

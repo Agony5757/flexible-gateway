@@ -24,32 +24,16 @@ providers:
     available_models:
       - "MiniMax-M3"
   # GLM Coding Plan：z.ai（api.z.ai）和智谱（open.bigmodel.cn）是同一账号
-  # 体系，同一把 key 在两个端点都可用，因此同一把 key 可以同时配在 zai 和
-  # zhipu 两个 provider 下（例如留一个备用端点）。provider 按端点选择；
+  # 体系，同一把 key 在两个端点都可用（哪个端点不稳就换 base_url）。
   # usage 检查按 key 条目区分：未配 organization/project 的是个人版
   # coding plan key，配了的是团队版 key。
-  zai:
-    base_url: "https://api.z.ai/api/anthropic"
-    api_keys:
-      - "your-glm-personal-api-key"
-    available_models:
-      - "glm-5.3"      # 路由省略 model 时的回退模型
-      - "glm-4.6v"
-  zai-team:
-    base_url: "https://api.z.ai/api/anthropic"
-    api_keys:
-      - key: "your-glm-team-api-key"
-        note: "队友名"
-        organization: "org-XXXXXXXX"    # GLM 团队版：组织 ID
-        project: "proj_XXXXXXXX"        # GLM 团队版：项目 ID
-    available_models:
-      - "glm-5.3"
   zhipu:
     base_url: "https://open.bigmodel.cn/api/anthropic"
     api_keys:
       - "your-glm-personal-api-key"
     available_models:
-      - "glm-5.3"
+      - "glm-5.3"      # 路由省略 model 时的回退模型
+      - "glm-4.6v"
   zhipu-team:
     base_url: "https://open.bigmodel.cn/api/anthropic"
     api_keys:
@@ -85,7 +69,7 @@ claude_settings:
 #     end: "24:00"
 #     routes:
 #       - pattern: "^claude-opus"
-#         provider: zai
+#         provider: zhipu
 #         model: "glm-5.3"
 #       - pattern: "^claude-sonnet"
 #         provider: xiaomi

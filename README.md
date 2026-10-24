@@ -187,7 +187,7 @@ Usage (timeout 15s per key)
 | GLM 个人版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit`（Authorization 直接带 key） | 未公开文档、但 z.ai 官方 coding 插件在用的接口，返回各窗口已用百分比与重置时间。z.ai 和智谱是同一账号体系，**两个端点都响应**；仅对个人版 coding plan 订阅有效，按量付费 key 退化为 probe |
 | GLM 团队版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit?type=2`，带 `bigmodel-organization`/`bigmodel-project` 头（取自 key 条目的 `organization`/`project` 字段） | 同一接口的团队版变体，返回 5 小时/每周窗口的积分用量；另查 `querySubscribeDetail` 显示套餐名与有效期，**两个端点都响应** |
 | USTC（api.llm.ustc.edu.cn，LiteLLM） | `GET /key/info`（Bearer 认证） | LiteLLM proxy 自带的 key 信息接口，返回 spend / max_budget / 限速等 |
-| DeepSeek（api.deepseek.com） | `GET /user/balance`（Bearer 认证） | 官方文档接口，返回预付费账户余额（总额 = 充值余额 + 未过期赠金，CNY/USD）；查询不消耗余额，明细见 `flexgate usage --verbose` |
+| DeepSeek（api.deepseek.com） | `GET /user/balance`（Bearer 认证） | 官方文档接口，返回预付费账户余额（总额 = 充值余额 + 未过期赠金，CNY/USD）；查询不消耗余额，统一摘要直接显示总额（如 `balance 489.61 CNY`），明细见 `flexgate usage --verbose` |
 | 小米 MiMo（token-plan-cn.xiaomimimo.com） | **无 key 可用的官方接口**（控制台内部接口需要浏览器 cookie，不采用） | 退化为 minimal probe |
 | 其他/未知平台 | minimal chat probe | 发一条输入 `"hi"`、`max_tokens=128` 的最小 `/v1/messages` 请求，验证 key 是否还能正常服务（会消耗极少量额度） |
 
@@ -336,8 +336,8 @@ server:
   port: 8765
 
 providers:
-  zai:                            # GLM 个人版 key，走 z.ai 端点
-    base_url: "https://api.z.ai/api/anthropic"
+  zhipu:                          # GLM 个人版 key（z.ai 端点同体系，base_url 可换）
+    base_url: "https://open.bigmodel.cn/api/anthropic"
     api_keys:
       - "your-glm-personal-api-key"
   minimax:
@@ -348,10 +348,6 @@ providers:
       - key: "your-minimax-api-key-2"
         note: "备用账号"
       - "your-minimax-api-key-3"   # 纯字符串写法（无备注）
-  zhipu:                          # 同一把 GLM 个人版 key 也可走智谱端点（同一账号体系）
-    base_url: "https://open.bigmodel.cn/api/anthropic"
-    api_keys:
-      - "your-glm-personal-api-key"
   zhipu-team:                     # GLM 团队版 key
     base_url: "https://open.bigmodel.cn/api/anthropic"
     api_keys:
@@ -359,13 +355,6 @@ providers:
         note: "队友名"
         organization: "org-XXXXXXXX"  # GLM 团队版 key：组织/项目 ID
         project: "proj_XXXXXXXX"      # （flexgate usage 查团队套餐额度用）
-  zai-team:                       # 团队版 key 同样可用于 z.ai 端点
-    base_url: "https://api.z.ai/api/anthropic"
-    api_keys:
-      - key: "your-glm-team-api-key"
-        note: "队友名"
-        organization: "org-XXXXXXXX"
-        project: "proj_XXXXXXXX"
 
 claude_settings:
   default_opus_model: "claude-opus-4-7"
@@ -380,12 +369,12 @@ claude_settings:
 #     end: "06:00"
 #     routes:
 #       - pattern: "^claude-sonnet"
-#         provider: zai
+#         provider: zhipu
 #         model: "glm-5.1"
 
 routes:                          # 从上到下匹配，首个命中生效
   - pattern: "^claude-opus"
-    provider: zai
+    provider: zhipu
     model: "glm-5.1"            # 可选，发给 provider 的实际模型名
   - pattern: "^claude-sonnet"
     provider: minimax

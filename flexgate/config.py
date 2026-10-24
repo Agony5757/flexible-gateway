@@ -386,39 +386,23 @@ providers:
     available_models:
       - "MiniMax-M3"
   # GLM Coding Plan keys: z.ai (api.z.ai) and zhipu (open.bigmodel.cn) are
-  # one account system — the same keys work on both endpoints, so a key may
-  # be listed under a zai and a zhipu provider at the same time (e.g. to
-  # keep a fallback endpoint). Pick the provider by endpoint; the usage
+  # one account system — the same keys work on both endpoints, so either
+  # base_url can be used (swap it if one endpoint is unstable). The usage
   # adapter is picked per key entry: without organization/project it is a
   # personal coding-plan key, with them a team key.
-  zai:
-    base_url: "https://api.z.ai/api/anthropic"
-    api_keys:
-      - "your-glm-personal-api-key"
-    available_models:
-      - "glm-5.3"      # used as fallback when a route omits `model`
-      - "glm-4.6v"
-  zai-team:
-    base_url: "https://api.z.ai/api/anthropic"
-    api_keys:
-      - key: "your-glm-team-api-key"
-        note: "teammate name"
-        organization: "org-XXXXXXXX"   # GLM team IDs (see comment above)
-        project: "proj_XXXXXXXX"
-    available_models:
-      - "glm-5.3"
   zhipu:
     base_url: "https://open.bigmodel.cn/api/anthropic"
     api_keys:
       - "your-glm-personal-api-key"
     available_models:
-      - "glm-5.3"
+      - "glm-5.3"      # used as fallback when a route omits `model`
+      - "glm-4.6v"
   zhipu-team:
     base_url: "https://open.bigmodel.cn/api/anthropic"
     api_keys:
       - key: "your-glm-team-api-key"
         note: "teammate name"
-        organization: "org-XXXXXXXX"
+        organization: "org-XXXXXXXX"   # GLM team IDs (see comment above)
         project: "proj_XXXXXXXX"
     available_models:
       - "glm-5.3"
@@ -449,7 +433,7 @@ claude_settings:
 #     end: "24:00"
 #     routes:
 #       - pattern: "^claude-opus"
-#         provider: zai
+#         provider: zhipu
 #         model: "glm-5.3"
 #       - pattern: "^claude-sonnet"
 #         provider: xiaomi
