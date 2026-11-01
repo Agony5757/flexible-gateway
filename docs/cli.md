@@ -72,6 +72,9 @@ flexgate service uninstall           # 停止、禁用并删除 unit
 - `service reload` 和 `config set/edit` 会在仅路由变化时发送 SIGUSR1；
   如果 endpoint 变化，则先检查再 restart。若只改 host、仍复用当前 port，
   为避免误停服务会要求先执行 `service stop`，再执行 `service start`。
+- 网关进程自身每 2 秒监视 config.yaml：无论文件被谁修改（`flexgate config`、
+  编辑器、`flexgate sync pull`），路由变更都会在数秒内自动热重载生效，
+  不依赖编辑端能否触达 systemd；解析失败的半成品文件保留旧配置继续服务。
 - 查看日志：`flexgate log`（`-f` 跟随、`--since`/`--grep` 过滤、`-r` 只看路由决策行）。
 
 ## 状态总览与用量查询
@@ -211,7 +214,8 @@ Flexgate config  —  ~/.flexgate/config.yaml
   （与 `flexgate status` 相同），并标注当前 active 的 key。
 - model 列表包含：`available_models` 中的各个模型、「使用 provider 默认
   （首个可用模型，不写死 model）」、以及「自定义模型…」（手动输入）。
-- 按 `s` 保存（并向运行中的网关发送 SIGUSR1 热重载，**无需重启即生效**），
+- 按 `s` 保存（**无需重启即生效**：网关监视配置文件，数秒内自动热重载；
+  SIGUSR1 仍可用作立即触发），
   按 `q` 退出（有未保存改动时会询问 "Config changed — activate now?"：
   选 Yes 立即保存并热重载生效，选 No 放弃改动）；子菜单中按 `Esc`/`←`
   返回上一级。

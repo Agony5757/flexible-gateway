@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import signal
 import time
 from collections.abc import AsyncGenerator
@@ -62,6 +64,56 @@ async def messages(request: Request) -> JSONResponse:
     return resp
 
 
+def _load_new_config(config_path: str) -> GatewayConfig | None:
+    try:
+        return load_config(config_path)
+    except Exception as e:
+        logger.error("Failed to reload config: %s", e)
+        return None
+
+
+# The gateway watches its config file so edits take effect within seconds no
+# matter how the file was changed (flexgate config, an editor, sync). The
+# CLI-side SIGUSR1 reload depends on the editing process reaching the systemd
+# user bus, which is not always available (SSH sessions, agent shells).
+CONFIG_WATCH_INTERVAL = 2.0
+
+
+async def _watch_config(app, config_path: str | None) -> None:
+    last_mtime: float | None = None
+    if config_path:
+        try:
+            last_mtime = os.path.getmtime(config_path)
+        except OSError:
+            pass
+    while True:
+        await asyncio.sleep(CONFIG_WATCH_INTERVAL)
+        try:
+            if not config_path:
+                continue
+            try:
+                mtime = os.path.getmtime(config_path)
+            except OSError:
+                continue
+            if last_mtime is None:
+                last_mtime = mtime
+                continue
+            if mtime == last_mtime:
+                continue
+            new_config = _load_new_config(config_path)
+            if new_config is not None:
+                app.state.config = new_config
+                logger.info("Config auto-reloaded (file changed)")
+            # Advance the marker even on failure so a broken file logs once,
+            # not every poll; the corrected save rewrites the file (new mtime)
+            # and reloads again.
+            last_mtime = mtime
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Config watcher error")
+
+
 def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlette:
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=10, read=3600, write=10, pool=10),
@@ -82,16 +134,19 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
     async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
         app.state.config = config
         app.state.client = client
+        watcher = asyncio.create_task(_watch_config(app, config_path))
 
         def _handle_sigusr1(signum, frame):
-            try:
-                app.state.config = load_config(config_path)
+            new_config = _load_new_config(config_path)
+            if new_config is not None:
+                app.state.config = new_config
                 logger.info("Config reloaded via SIGUSR1")
-            except Exception as e:
-                logger.error("Failed to reload config: %s", e)
 
         signal.signal(signal.SIGUSR1, _handle_sigusr1)
-        yield
+        try:
+            yield
+        finally:
+            watcher.cancel()
         await client.aclose()
 
     return Starlette(routes=routes, lifespan=lifespan)
