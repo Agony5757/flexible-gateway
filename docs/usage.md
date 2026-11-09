@@ -1,6 +1,8 @@
 # 用量查询
 
 `flexgate status` 和 `flexgate usage` 会逐一查询**每个 key** 的用量/额度。
+两者的第一行都会显示本地系统时间（`usage` 单独一行；`status` 附在首行
+版本号旁），标注本次快照的生成时刻。
 默认输出**统一摘要**：每个 key 一行，包含套餐名、5 小时窗口余额百分比、
 周窗口余额百分比、5 小时窗口剩余时间（距重置的倒计时）和周用量剩余时间；
 `--verbose` 才显示各适配器的原始明细。
@@ -30,6 +32,8 @@
 ## 统一摘要（默认输出）
 
 ```text
+2026-10-07 19:59:42
+
 Usage (timeout 15s per key)
   zhipu
     ✓ #1 cbc4***sL7n [main]  plan pro   5h 88% · 4h 36m   weekly 81% · 6d 16h 15m
@@ -66,6 +70,8 @@ Usage (timeout 15s per key)
 的原始逐行信息，与旧版输出一致：
 
 ```text
+2026-10-07 20:01:15
+
 Usage (timeout 15s per key)
   kimi:
     ✓ key #1 (sk-k***66N6) [ywj]  Kimi Code usages API (unofficial)
@@ -139,6 +145,8 @@ provider 下时缓存互不影响），此后 `flexgate status` / `flexgate usag
 提示：
 
 ```text
+2026-10-07 20:02:33
+
 Usage (timeout 15s per key)
   2 key(s) skipped — last check failed (recheck with: flexgate usage --force)
   zai

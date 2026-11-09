@@ -76,6 +76,13 @@ def _format_duration(seconds: float, style: str) -> str:
         return f"{hours}h {minutes}m"
     return f"{minutes}m"
 
+
+def _now_str() -> str:
+    """Local system time stamped on the first output line of usage/status."""
+    from datetime import datetime
+
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
 # ── run (foreground debugging) ─────────────────────────────────────
 
 def _service_config_arg(args: argparse.Namespace) -> str | None:
@@ -174,7 +181,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         _emit_json(_status_json_payload(config, config_path, args))
         return
 
-    print(_bold(f"flexgate {__version__}"))
+    print(_bold(f"flexgate {__version__}") + _dim(f" · {_now_str()}"))
     print(f"  {_dim('config:')}  {os.path.abspath(config_path)}")
     print(f"  {_dim('server:')}  {_cyan(f'{config.server.host}:{config.server.port}')}")
 
@@ -255,6 +262,7 @@ def cmd_usage(args: argparse.Namespace) -> None:
         _emit_json(payload)
         return
 
+    print(_dim(_now_str()))
     _print_usage(config, timeout, force=force, verbose=verbose,
                  time_format=getattr(args, "time_format", "dhm"))
 
