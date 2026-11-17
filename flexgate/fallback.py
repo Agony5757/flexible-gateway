@@ -26,7 +26,7 @@ import re
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SUPPORTED_ROUTES = ("POST /v1/messages", "POST /v1/images/generations")
+SUPPORTED_ROUTES = ("POST /v1/messages", "POST /v1/responses", "POST /v1/images/generations")
 
 
 def error_json(message: str, status: int, error_type: str, code: str) -> JSONResponse:
@@ -46,9 +46,16 @@ _UNSUPPORTED_FAMILIES: list[tuple[re.Pattern[str], str]] = [
         "Count tokens client-side (e.g. with a tokenizer) instead.",
     ),
     (
-        re.compile(r"^/v1/(chat/completions|responses)(/.*)?$"),
-        "OpenAI chat is not served: flexgate proxies Anthropic-style POST /v1/messages only. "
-        "Point an Anthropic-compatible client at this gateway, or call the upstream provider directly.",
+        re.compile(r"^/v1/chat/completions(/.*)?$"),
+        "OpenAI chat is not served: flexgate proxies Anthropic-style POST /v1/messages "
+        "and Responses-style POST /v1/responses only. "
+        "Point an Anthropic/Responses-compatible client at this gateway, or call the upstream provider directly.",
+    ),
+    (
+        # POST /v1/responses is served above; this catches retrieval etc.
+        re.compile(r"^/v1/responses(/.*)?$"),
+        "Only POST /v1/responses (create) is proxied, matching Codex CLI's stateless "
+        "store=false traffic; response retrieval/cancellation is not available.",
     ),
     (
         re.compile(r"^/v1/images/edits$"),
@@ -78,7 +85,7 @@ async def fallback(request: Request) -> JSONResponse:
     """Catch-all handler for every path/method flexgate does not serve."""
     path = request.url.path.rstrip("/") or "/"
 
-    if path in ("/v1/messages", "/v1/images/generations"):
+    if path in ("/v1/messages", "/v1/responses", "/v1/images/generations"):
         return error_json(
             f"{request.method} is not allowed on {path}; use POST.",
             405,

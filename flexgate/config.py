@@ -48,12 +48,21 @@ class ApiKey:
     project: str = ""
 
 
+# Upstream wire protocols. "anthropic" (default) speaks Anthropic Messages
+# (`{base_url}/v1/messages`, x-api-key auth) — the Claude Code path. "responses"
+# speaks the OpenAI Responses API (`{base_url}/responses`, Bearer auth) —
+# what Codex CLI requires; upstreams such as GLM (api.z.ai/api/v1) and Kimi
+# (api.kimi.com/coding/v1) expose Responses-compatible endpoints.
+WIRES = ("anthropic", "responses")
+
+
 @dataclass
 class ProviderConfig:
     name: str
     base_url: str
     api_keys: list[ApiKey] = field(default_factory=list)
     available_models: list[str] = field(default_factory=list)
+    wire: str = "anthropic"
 
     @property
     def default_model(self) -> str | None:
@@ -239,11 +248,17 @@ def load_config(path: str | None = None) -> GatewayConfig:
             raise ValueError(
                 f"Provider '{name}': 'available_models' must be a list of model names"
             )
+        wire = prov.get("wire", "anthropic")
+        if wire not in WIRES:
+            raise ValueError(
+                f"Provider '{name}': 'wire' must be one of {WIRES} (got '{wire}')"
+            )
         cfg.providers[name] = ProviderConfig(
             name=name,
             base_url=prov["base_url"].rstrip("/"),
             api_keys=_parse_api_keys(name, prov),
             available_models=[str(m) for m in available],
+            wire=wire,
         )
 
     cfg.routes = _parse_routes(raw.get("routes", []), cfg.providers)
@@ -328,6 +343,8 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
         }
         if prov.available_models:
             entry["available_models"] = list(prov.available_models)
+        if prov.wire != "anthropic":
+            entry["wire"] = prov.wire
         data["providers"][name] = entry
 
     if cfg.schedule:
@@ -368,6 +385,10 @@ server:
 # usage page's request headers; `flexgate usage` needs them to query the
 # team plan quota, and without them the entry is treated as a personal
 # coding-plan key.
+# `wire` selects the upstream protocol: "anthropic" (default, /v1/messages,
+# x-api-key) or "responses" (/v1/responses, Bearer) for Codex CLI against
+# Responses-compatible upstreams such as z.ai (https://api.z.ai/api/v1)
+# or Kimi (https://api.kimi.com/coding/v1).
 # A route's `active_key` (see below)
 # selects which key its requests start from; when that key fails with a
 # retryable error (401/402/403/429/5xx/529 or a connection error — e.g.

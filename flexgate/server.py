@@ -15,7 +15,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from flexgate.config import GatewayConfig, load_config
-from flexgate.fallback import fallback
+from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_request
 from flexgate.router import NoRouteMatchError, resolve
@@ -59,6 +59,55 @@ async def messages(request: Request) -> JSONResponse:
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     logger.info(
         "[%s] %s -> %s (%s) | %s | %dms",
+        schedule_name, model_name, provider.name, display_model, resp.status_code, elapsed_ms,
+    )
+    return resp
+
+
+async def responses(request: Request) -> JSONResponse:
+    """OpenAI Responses API endpoint (POST /v1/responses) — the wire Codex
+    CLI speaks. Pure passthrough: the body's ``model`` field drives the same
+    regex routing as /v1/messages, and only Responses-wire providers may serve
+    it (protocol translation is out of scope)."""
+    t0 = time.monotonic()
+    config: GatewayConfig = request.app.state.config
+    client: httpx.AsyncClient = request.app.state.client
+
+    body_bytes = await request.body()
+    try:
+        body_json = json.loads(body_bytes)
+    except json.JSONDecodeError:
+        return error_json("Invalid JSON in request body", 400, "invalid_request_error", "invalid_json")
+
+    model_name = body_json.get("model", "")
+
+    try:
+        provider, model_override, schedule_name, route = resolve(config, model_name)
+    except NoRouteMatchError as exc:
+        return error_json(str(exc), 503, "not_found_error", "route_not_found")
+
+    if provider.wire != "responses":
+        return error_json(
+            f"Route for '{model_name}' matched provider '{provider.name}', which speaks the "
+            f"Anthropic wire ({{base_url}}/v1/messages) and cannot serve /v1/responses. "
+            f"Add a 'wire: responses' provider (e.g. z.ai 'https://api.z.ai/api/v1' or Kimi "
+            f"'https://api.kimi.com/coding/v1') and a route matching this model.",
+            501,
+            "not_implemented",
+            "wire_mismatch",
+        )
+
+    display_model = model_override or model_name
+    logger.info("[%s] %s -> %s (%s) [responses]", schedule_name, model_name, provider.name, display_model)
+
+    incoming_headers = dict(request.headers)
+    resp = await handle_request(
+        client, body_bytes, body_json, incoming_headers, provider, model_override, route,
+    )
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    logger.info(
+        "[%s] %s -> %s (%s) [responses] | %s | %dms",
         schedule_name, model_name, provider.name, display_model, resp.status_code, elapsed_ms,
     )
     return resp
@@ -121,6 +170,7 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
 
     routes = [
         Route("/v1/messages", messages, methods=["POST"]),
+        Route("/v1/responses", responses, methods=["POST"]),
         Route("/v1/images/generations", images_generate, methods=["POST"]),
         Route("/v1/images/edits", images_edits, methods=["POST"]),
         # Catch-all last: structured, reasoned errors for anything unsupported.

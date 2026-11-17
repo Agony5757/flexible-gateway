@@ -68,8 +68,13 @@ def _error_json(error_type: str, message: str, status: int) -> JSONResponse:
 
 
 def _build_upstream_headers(
-    incoming_headers: dict[str, str], api_key: str
+    incoming_headers: dict[str, str], api_key: str, wire: str = "anthropic"
 ) -> dict[str, str]:
+    if wire == "responses":
+        return {
+            "content-type": "application/json",
+            "authorization": f"Bearer {api_key}",
+        }
     return {
         "content-type": "application/json",
         "x-api-key": api_key,
@@ -91,13 +96,20 @@ async def handle_request(
         body_json["model"] = model_override
 
     model = body_json.get("model", "")
-    strip_images = not _model_supports_multimodal(model) and _has_image_content(body_json)
-    if strip_images:
-        _strip_images_from_request(body_json)
-        logger.info("Stripped image content for non-multimodal model: %s", model)
+    if provider.wire == "responses":
+        # Responses wire: passthrough of the OpenAI Responses body; image
+        # items (input_image) are left as-is — an honest upstream 4xx beats
+        # silent degradation until per-wire multimodal handling is needed.
+        url = f"{provider.base_url}/responses"
+        strip_images = False
+    else:
+        url = f"{provider.base_url}/v1/messages"
+        strip_images = not _model_supports_multimodal(model) and _has_image_content(body_json)
+        if strip_images:
+            _strip_images_from_request(body_json)
+            logger.info("Stripped image content for non-multimodal model: %s", model)
 
     body = json.dumps(body_json, ensure_ascii=False).encode()
-    url = f"{provider.base_url}/v1/messages"
     is_stream = body_json.get("stream", False)
 
     # Key fallback: try keys starting from the route's active-key pointer.
@@ -120,7 +132,7 @@ async def handle_request(
                 provider.name, index + 1, _mask_key(entry.key),
                 f" [{entry.note}]" if entry.note else "",
             )
-        headers = _build_upstream_headers(incoming_headers, entry.key)
+        headers = _build_upstream_headers(incoming_headers, entry.key, provider.wire)
         if is_stream:
             resp, retryable = await _stream_proxy(client, url, headers, body, provider.name)
         else:

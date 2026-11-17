@@ -77,10 +77,16 @@ without a systemd user instance.
 
 ```
 Claude Code → POST /v1/messages (model="claude-sonnet-4-6")
-  → server.py   (Starlette app, /v1/messages + /v1/images/* routes)
+  → server.py   (Starlette app, /v1/messages + /v1/responses + /v1/images/* routes)
   → router.py   (resolve(): regex match model, check schedule windows first, then default routes)
   → proxy.py    (rewrite model field if override, swap x-api-key, SSE streaming pass-through)
   → Upstream provider (z.ai, minimax, xiaomi, etc.)
+
+Codex CLI → POST /v1/responses (model="glm-5.3", wire_api="responses")
+  → server.py   (same regex routing on the body's model field)
+  → proxy.py    (passthrough to {base_url}/responses with Bearer auth — provider must
+                 declare `wire: responses`; no protocol translation)
+  → Responses-compatible upstream (z.ai /api/v1/responses, kimi.com /coding/v1/responses)
 
 OpenAI-style client → POST /v1/images/generations
   → images.py   (translate to MiniMax /v1/image_generation; provider auto-detected by base_url)
@@ -92,11 +98,11 @@ OpenAI-style client → POST /v1/images/generations
 |------|------|
 | `cli.py` | argparse CLI; service lifecycle commands, foreground `run`, config/settings/sync commands, `flexgate log` journal viewer; unified usage-summary rendering (plan + 5h/weekly percent + reset countdown; `--verbose` for raw lines, `--time-format` units) and `--json` output for every data command (mutating service commands are wrapped so their human output lands in a `log` array) |
 | `ui.py` | Shared terminal styling: ANSI helpers (`bold`/`dim`/`red`/...), `ok`/`warn`/`fail`/`err` output helpers, `emit_json`/`json_fail` (`--json` convention `{"ok": ...}`), `FlexgateHelpFormatter` + `FlexgateParser` (colored help on every Python version; all gated by `NO_COLOR` + stdout isatty) |
-| `config.py` | Pydantic-like dataclasses (`GatewayConfig`, `ProviderConfig`, `RouteConfig`, `ScheduleEntry`), YAML load/save, `TIER_PATTERNS` regex map, `is_placeholder_key` |
+| `config.py` | Pydantic-like dataclasses (`GatewayConfig`, `ProviderConfig`, `RouteConfig`, `ScheduleEntry`), YAML load/save, `TIER_PATTERNS` regex map, `is_placeholder_key`; `ProviderConfig.wire` selects the upstream protocol (`anthropic` → `{base_url}/v1/messages` + x-api-key, `responses` → `{base_url}/responses` + Bearer) |
 | `router.py` | `resolve(config, model)` — schedule-first then default routes, first regex match wins; model aliases normalized before matching |
 | `proxy.py` | `handle_request()` — httpx async proxy, per-key fallback retry loop, SSE streaming + JSON pass-through |
 | `usage.py` | `flexgate status` usage queries — per-platform adapters (MiniMax coding_plan API, Kimi Code usages API, GLM coding-plan/team quota APIs, LiteLLM `/key/info`, DeepSeek balance API) plus a minimal chat probe fallback; every adapter also fills a normalized `QuotaInfo` (plan + 5h/weekly `WindowQuota`: remaining percent, reset epoch; plus a `balance` text for prepaid credit) used by the unified summary and `--json`; unreported platform data ("?") stays None → displayed as 0% / no countdown |
-| `server.py` | Starlette app creation, `POST /v1/messages` + `POST /v1/images/{generations,edits}` endpoints, `SIGUSR1` lifespan reload |
+| `server.py` | Starlette app creation, `POST /v1/messages` + `POST /v1/responses` (Codex passthrough; non-responses providers get a structured `wire_mismatch` 501) + `POST /v1/images/{generations,edits}` endpoints, `SIGUSR1` lifespan reload |
 | `images.py` | OpenAI Images API → MiniMax `/v1/image_generation` translation (`image-01`, size→width/height clamped to 512–2048 mult of 8, `data.image_base64[]`→`data[].b64_json`); edits endpoint returns 501; unknown image model names get 501 `model_not_supported` |
 | `fallback.py` | Catch-all route: merged Anthropic/OpenAI-shaped JSON errors for every unserved path — 404 `route_not_found` (lists valid routes), 405 `method_not_allowed`, 501 `endpoint_not_supported` per recognized API family with an actionable reason |
 | `main.py` | Thin bootstrap: load config → create app → run uvicorn |

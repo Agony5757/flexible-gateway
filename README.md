@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/flexgate)](https://pypi.org/project/flexgate/)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://agony5757.github.io/flexible-gateway/)
 
-本地 Anthropic API 网关，根据请求中的 model 名称自动路由到不同的 provider。同时提供 Claude Code settings.json 的自动管理功能。
+本地 Anthropic API 网关，根据请求中的 model 名称自动路由到不同的 provider。同时提供 Claude Code settings.json 的自动管理功能，并通过 `/v1/responses` 透传支持 Codex CLI（GLM、Kimi 等 Responses 兼容上游）。
 
 完整文档见 **[agony5757.github.io/flexible-gateway](https://agony5757.github.io/flexible-gateway/)**（Sphinx 构建，源文件在 `docs/`，随 main 分支自动发布）。
 
@@ -15,6 +15,50 @@ Claude Code 只能配置一个 `ANTHROPIC_BASE_URL`，所有 tier（opus/sonnet/
 Claude Code → localhost:8765 → opus  → z.ai (glm-5.1)
                            → sonnet → minimax (MiniMax-M3)
                            → haiku  → minimax (MiniMax-M3)
+
+Codex CLI  → localhost:8765/v1/responses → glm-5.3 → z.ai (Responses API)
+                                      → k3.1-pro → kimi.com (Responses API)
+```
+
+### Codex CLI 支持
+
+Codex CLI（≥0.84）只说 OpenAI Responses 协议（`wire_api = "chat"` 已被移除）。flexgate 的
+`POST /v1/responses` 端点按同样的 model 正则路由，透传到声明了 `wire: responses` 的 provider
+（z.ai `https://api.z.ai/api/v1`、Kimi `https://api.kimi.com/coding/v1` 等），key 轮换/调度/
+热重载全部复用。不做协议转换：路由命中 anthropic wire 的 provider 时返回结构化 `wire_mismatch` 错误。
+
+`~/.codex/config.toml` 接入方式（配合 `~/.codex/models.json` 模型目录）：
+
+```toml
+model_provider = "flexgate"
+model = "glm-5.3"
+model_catalog_json = "~/.codex/models.json"
+
+[model_providers.flexgate]
+name = "Flexgate"
+base_url = "http://127.0.0.1:8765/v1"
+wire_api = "responses"
+experimental_bearer_token = "gateway"   # 占位符，网关替换为真实 key
+```
+
+对应 `config.yaml` 片段：
+
+```yaml
+providers:
+  zai-responses:
+    base_url: "https://api.z.ai/api/v1"
+    wire: responses
+    api_keys:
+      - "your-glm-api-key"
+    available_models: ["glm-5.3", "glm-5.3-flash"]
+
+routes:
+  - pattern: "^glm-5\\.3-flash"
+    provider: zai-responses
+    model: "glm-5.3-flash"
+  - pattern: "^glm-"
+    provider: zai-responses
+    model: "glm-5.3"
 ```
 
 > **运行原则：持久化只走 service。** Linux 上的持久化 serve 只由 systemd 用户服务
@@ -202,7 +246,7 @@ Usage (timeout 15s per key)
 
 ### HTTP API（图像生成与结构化错误）
 
-除 `POST /v1/messages` 外，网关还提供 OpenAI 兼容的图像生成端点
+除 `POST /v1/messages` 和 `POST /v1/responses`（OpenAI Responses 透传，Codex CLI 用）外，网关还提供 OpenAI 兼容的图像生成端点
 `POST /v1/images/generations`：自动发现配置中的 MiniMax provider，把请求
 翻译为 MiniMax `image-01` 文生图（模型名提示如 `gpt-image`/`dall-e` 均可，
 `size` 钳制到 512–2048 的 8 倍数，响应为 `data[].b64_json`）。
@@ -394,6 +438,7 @@ routes:                          # 从上到下匹配，首个命中生效
 |------|------|
 | `server.host/port` | 网关监听地址 |
 | `providers.<name>.base_url` | Provider 的 API 地址 |
+| `providers.<name>.wire` | 上游协议：`anthropic`（默认，`{base_url}/v1/messages` + x-api-key）或 `responses`（`{base_url}/responses` + Bearer，Codex 用，需 Responses 兼容上游） |
 | `providers.<name>.api_keys` | API key 列表（一个或多个，互为 fallback）；每项为 key 字符串或 `{key, note}`（`note` 是备注）。智谱团队版 key 还可加 `organization`/`project`（团队组织/项目 ID），供 `flexgate usage` 查询团队套餐额度 |
 | `providers.<name>.available_models` | 该 provider 的可用模型列表，首个条目作为路由省略 `model` 时的回退模型 |
 | `claude_settings.*` | 写入 settings.json 的模型和超时配置 |

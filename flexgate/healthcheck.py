@@ -1,8 +1,10 @@
 """Provider connectivity verification.
 
 Tests each unique ``(provider, model)`` combination referenced by the
-configured routes (default + schedule) by issuing a minimal
-``POST /v1/messages`` request with ``max_tokens=1``.
+configured routes (default + schedule) by issuing a minimal request:
+``POST /v1/messages`` with ``max_tokens=1`` for Anthropic-wire providers,
+``POST /responses`` with ``max_output_tokens=16`` for Responses-wire
+providers (the OpenAI Responses API Codex CLI speaks).
 
 This catches the common pre-flight failure modes before the gateway
 starts accepting traffic:
@@ -92,17 +94,31 @@ async def _check_one(
             "api_key looks like a placeholder — edit your config.yaml",
         )
 
-    url = f"{provider.base_url}/v1/messages"
-    headers = {
-        "content-type": "application/json",
-        "x-api-key": provider.api_key,
-        "anthropic-version": "2023-06-01",
-    }
-    body = {
-        "model": model or _FALLBACK_TEST_MODEL,
-        "max_tokens": 1,
-        "messages": [{"role": "user", "content": "ping"}],
-    }
+    if provider.wire == "responses":
+        url = f"{provider.base_url}/responses"
+        headers = {
+            "content-type": "application/json",
+            "authorization": f"Bearer {provider.api_key}",
+        }
+        body = {
+            "model": model or _FALLBACK_TEST_MODEL,
+            "input": "ping",
+            "max_output_tokens": 16,
+            "store": False,
+            "stream": False,
+        }
+    else:
+        url = f"{provider.base_url}/v1/messages"
+        headers = {
+            "content-type": "application/json",
+            "x-api-key": provider.api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        body = {
+            "model": model or _FALLBACK_TEST_MODEL,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "ping"}],
+        }
 
     try:
         resp = await client.post(url, headers=headers, json=body, timeout=timeout)
