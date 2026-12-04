@@ -251,9 +251,8 @@ Usage (timeout 15s per key)
 **同一个 key 只查一次、只显示一次**：一个 key 同时挂在两个 provider 下时
 （典型场景：原生 Responses 的 `zai-responses` 与 anthropic wire 的 `zhipu`
 共用同一批 key），查询会归到一个「归属」provider（优先有专用用量接口的、
-再优先 anthropic wire 的），另一个 provider 不再重复查询，只显示一行提示
-（如 `zai-responses  same key(s) already shown under zhipu`）；
-`--json` 里对应 `duplicates` 字段。
+再优先 anthropic wire 的），另一个 provider 不再重复查询，也不在终端输出中显示；
+`--json` 里仍保留对应的 `duplicates` 字段。
 
 各平台的用量查询方式差异很大，flexgate 按 `base_url` 自动选择适配器
 （GLM 平台还按 key 条目是否配置 `organization`/`project` 区分个人版/团队版）：

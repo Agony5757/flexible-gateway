@@ -329,7 +329,6 @@ def _print_usage_summary(
     for name in order or list(usage):
         results = usage.get(name)
         if not results:
-            _print_duplicate_note(name, (duplicates or {}).get(name), whole=True)
             continue
         print(f"  {_bold(_cyan(name))}")
         rows = []  # (result, key, plan|None, five, weekly, detail|None)
@@ -360,16 +359,12 @@ def _print_usage_summary(
                 print(line)
             else:
                 print(f"    {marker} {key.ljust(key_w)}  {_dim(detail)}")
-        _print_duplicate_note(name, (duplicates or {}).get(name))
+        _print_duplicate_note((duplicates or {}).get(name))
 
 
-def _print_duplicate_note(name: str, owners: list[str] | None, whole: bool = False) -> None:
-    """One dim line for a provider whose keys are reported under another one."""
-    if not owners:
-        return
-    if whole:
-        print(f"  {_bold(_cyan(name))}  {_dim('same key(s) already shown under ' + ', '.join(owners))}")
-    else:
+def _print_duplicate_note(owners: list[str] | None) -> None:
+    """One dim line when only some of a provider's keys are reported elsewhere."""
+    if owners:
         print(f"    {_dim('other key(s) also shown under ' + ', '.join(owners))}")
 
 
@@ -404,7 +399,6 @@ def _print_usage_verbose(
     for name in order or list(usage):
         results = usage.get(name)
         if not results:
-            _print_duplicate_note(name, (duplicates or {}).get(name), whole=True)
             continue
         print(f"  {_bold(_cyan(name))}")
         for r in results:
@@ -415,7 +409,7 @@ def _print_usage_verbose(
                     print(f"        {_dim(line)}")
                 else:
                     print(f"        {line if r.ok else _red(line)}")
-        _print_duplicate_note(name, (duplicates or {}).get(name))
+        _print_duplicate_note((duplicates or {}).get(name))
 
 
 # ── settings subcommands ────────────────────────────────────────────

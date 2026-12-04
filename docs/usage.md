@@ -36,13 +36,8 @@
 2. anthropic wire 的 provider 优先于 `wire: responses` 的；
 3. 配置文件中的先后顺序。
 
-未被归属的 provider 不再查询，只显示一行提示：
-
-```text
-  zai-responses  same key(s) already shown under zhipu
-```
-
-`flexgate usage --json` / `status --json` 的 `usage.duplicates` 字段给出
+未被归属的 provider 不再查询，也不在终端输出中显示。
+`flexgate usage --json` / `status --json` 的 `usage.duplicates` 字段仍给出
 同样的映射（provider → 已展示这些 key 的 provider 列表）。占位符 key 不参与
 去重（本地状态，不发请求）。
 
