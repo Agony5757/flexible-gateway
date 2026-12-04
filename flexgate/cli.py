@@ -398,7 +398,11 @@ def cmd_sync(args: argparse.Namespace) -> None:
     from flexgate.sync import sync_pull, sync_push
     action = getattr(args, "action", None) or "pull"
     if action == "push":
-        sync_push(args.config, as_json=_wants_json(args))
+        sync_push(
+            args.config,
+            dry_run=getattr(args, "dry_run", False),
+            as_json=_wants_json(args),
+        )
     else:
         sync_pull(
             args.config,
@@ -1240,7 +1244,8 @@ def _print_sync_help() -> None:
   {_dim("is a declared dependency. 'flexgate sync' (pull) replaces the local")}
   {_dim("config.yaml with the remote document (a timestamped backup is kept); on a")}
   {_dim("machine without config.yaml the pull bootstraps the file. Use")}
-  {_dim("'flexgate sync push' to upload, and --dry-run to preview. The document")}
+  {_dim("'flexgate sync push' to upload; --dry-run previews either direction")}
+  {_dim("(push uploads nothing, pull writes nothing locally). The document")}
   {_dim("lives at app 'flexgate', name 'config.yaml'. Changes hot-reload the")}
   {_dim("running service automatically.")}
 """)
@@ -1512,7 +1517,7 @@ def main() -> None:
     )
     sy.add_argument(
         "--dry-run", action="store_true",
-        help="Show what would change without writing the config"
+        help="Preview only: push uploads nothing, pull writes nothing locally"
     )
     _add_json_flag(sy)
 

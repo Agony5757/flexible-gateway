@@ -51,7 +51,7 @@ def _get_client(as_json: bool = False):
     return client, DEFAULT_APP
 
 
-def sync_push(config_path: str, as_json: bool = False) -> dict | None:
+def sync_push(config_path: str, dry_run: bool = False, as_json: bool = False) -> dict | None:
     """Upload the local config.yaml to the confsync server."""
     from flexgate.ui import emit_json, json_fail
 
@@ -60,11 +60,26 @@ def sync_push(config_path: str, as_json: bool = False) -> dict | None:
         if as_json:
             json_fail(message)
         err(message, 1)
-    with open(config_path, encoding="utf-8") as f:
-        content = f.read()
 
     client, app = _get_client(as_json)
     confsync, _ = _import_confsync()
+
+    if dry_run:
+        report = {
+            "action": "push",
+            "server": client.server_url,
+            "document": f"{app}/{DOC_NAME}",
+            "result": "would-push",
+        }
+        if as_json:
+            emit_json({"ok": True, **report})
+            return None
+        print(f"{yellow('Dry run:')} would push {cyan(config_path)} → "
+              f"{dim(f'{app}/{DOC_NAME} on {client.server_url}')} (no upload).")
+        return report
+
+    with open(config_path, encoding="utf-8") as f:
+        content = f.read()
     with client:
         try:
             version = client.push(app, DOC_NAME, content)

@@ -42,7 +42,8 @@ flexgate settings apply --dry-run           # preview the env diff without writi
 # confsync config sync
 flexgate sync                               # pull: replace local config.yaml with the remote document (backup first)
 flexgate sync push                          # upload local config.yaml to the server
-flexgate sync --dry-run                     # preview changes without writing
+flexgate sync --dry-run                     # preview pull: reads remote, writes nothing locally
+flexgate sync push --dry-run                # preview push: uploads nothing (no new remote version)
 
 # Versioning / upgrades
 flexgate --version                          # print package version

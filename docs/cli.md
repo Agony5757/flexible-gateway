@@ -31,7 +31,7 @@ usage: flexgate [-h] [--config CONFIG] [--version] [--json]
 | `update --json [--check]` | 包版本/升级动作、配置 schema 迁移状态、服务 reload 结果与执行日志 |
 | `config show/path/init/set --json` | 配置全量（key 掩码）、路径、创建结果、路由变更 |
 | `settings import/apply --json` | 导入/应用结果（token 掩码；`apply --dry-run` 不写文件） |
-| `sync --json [--dry-run]` | 动作、服务器、文档、结果（pushed/bootstrapped/replaced）与备份路径 |
+| `sync --json [--dry-run]` | 动作、服务器、文档、结果（pushed/would-push/bootstrapped/would-bootstrap/replaced/would-replace）与备份路径 |
 | `service status --json` | systemd 状态（installed/active/enabled）、unit、配置、applied endpoint、legacy 进程、当前路由 |
 | `service install/uninstall/start/stop/restart/reload --json` | `{"ok", "action", "exit_code", "log": [原人类输出行]}` |
 | `log --json` | journalctl 原生 NDJSON（每行一个 JSON 对象，`-f` 流式；`--grep`/`-r` 过滤 MESSAGE 字段） |
@@ -275,8 +275,12 @@ confsync 配置段）：
 flexgate sync              # 默认 pull：用远端文档整体替换本地配置（先备份）
 flexgate sync pull         # 同上
 flexgate sync push         # 上传本地 config.yaml
-flexgate sync --dry-run    # 只预览，不写配置
+flexgate sync --dry-run    # 只预览，不写配置（pull）
+flexgate sync push --dry-run  # 只预览，不上传任何内容（push）
 ```
+
+`--dry-run` 对两个方向都生效：pull 只读取远端、不写本地文件；push
+不向服务器上传任何内容（不产生新版本），仅打印将要推送的文档与目标服务器。
 
 更多细节见 `flexgate help`。
 
