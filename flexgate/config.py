@@ -52,7 +52,9 @@ class ApiKey:
 # (`{base_url}/v1/messages`, x-api-key auth) — the Claude Code path. "responses"
 # speaks the OpenAI Responses API (`{base_url}/responses`, Bearer auth) —
 # what Codex CLI requires; upstreams such as GLM (api.z.ai/api/v1) and Kimi
-# (api.kimi.com/coding/v1) expose Responses-compatible endpoints.
+# (api.kimi.com/coding/v1) expose Responses-compatible endpoints. A
+# POST /v1/responses request routed to an anthropic-wire provider is
+# translated by flexgate.responses, so every provider can serve Codex CLI.
 WIRES = ("anthropic", "responses")
 
 
@@ -388,7 +390,8 @@ server:
 # `wire` selects the upstream protocol: "anthropic" (default, /v1/messages,
 # x-api-key) or "responses" (/v1/responses, Bearer) for Codex CLI against
 # Responses-compatible upstreams such as z.ai (https://api.z.ai/api/v1)
-# or Kimi (https://api.kimi.com/coding/v1).
+# or Kimi (https://api.kimi.com/coding/v1). Anthropic-wire providers serve
+# POST /v1/responses too — flexgate translates the protocol for them.
 # A route's `active_key` (see below)
 # selects which key its requests start from; when that key fails with a
 # retryable error (401/402/403/429/5xx/529 or a connection error — e.g.

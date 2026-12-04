@@ -18,6 +18,11 @@ from flexgate.config import GatewayConfig, load_config
 from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_request
+from flexgate.responses import (
+    TranslationError,
+    responses_request_to_anthropic,
+    translate_response,
+)
 from flexgate.router import NoRouteMatchError, resolve
 
 logger = logging.getLogger("flexgate")
@@ -66,9 +71,11 @@ async def messages(request: Request) -> JSONResponse:
 
 async def responses(request: Request) -> JSONResponse:
     """OpenAI Responses API endpoint (POST /v1/responses) — the wire Codex
-    CLI speaks. Pure passthrough: the body's ``model`` field drives the same
-    regex routing as /v1/messages, and only Responses-wire providers may serve
-    it (protocol translation is out of scope)."""
+    CLI speaks. The body's ``model`` field drives the same regex routing as
+    /v1/messages. Providers declaring ``wire: responses`` are pure
+    passthrough; every other (Anthropic-wire) provider is served through
+    ``flexgate.responses``, which translates request and answer (JSON and
+    SSE) between the Responses and Messages protocols."""
     t0 = time.monotonic()
     config: GatewayConfig = request.app.state.config
     client: httpx.AsyncClient = request.app.state.client
@@ -86,29 +93,34 @@ async def responses(request: Request) -> JSONResponse:
     except NoRouteMatchError as exc:
         return error_json(str(exc), 503, "not_found_error", "route_not_found")
 
-    if provider.wire != "responses":
-        return error_json(
-            f"Route for '{model_name}' matched provider '{provider.name}', which speaks the "
-            f"Anthropic wire ({{base_url}}/v1/messages) and cannot serve /v1/responses. "
-            f"Add a 'wire: responses' provider (e.g. z.ai 'https://api.z.ai/api/v1' or Kimi "
-            f"'https://api.kimi.com/coding/v1') and a route matching this model.",
-            501,
-            "not_implemented",
-            "wire_mismatch",
-        )
-
     display_model = model_override or model_name
-    logger.info("[%s] %s -> %s (%s) [responses]", schedule_name, model_name, provider.name, display_model)
+    native = provider.wire == "responses"
+    wire_label = "responses" if native else "responses->anthropic"
+    logger.info(
+        "[%s] %s -> %s (%s) [%s]",
+        schedule_name, model_name, provider.name, display_model, wire_label,
+    )
 
     incoming_headers = dict(request.headers)
-    resp = await handle_request(
-        client, body_bytes, body_json, incoming_headers, provider, model_override, route,
-    )
+    if native:
+        resp = await handle_request(
+            client, body_bytes, body_json, incoming_headers, provider, model_override, route,
+        )
+    else:
+        try:
+            anthropic_body, ctx = responses_request_to_anthropic(body_json, model=display_model)
+        except TranslationError as exc:
+            return error_json(str(exc), 400, "invalid_request_error", "invalid_request")
+        upstream = await handle_request(
+            client, b"", anthropic_body, incoming_headers, provider, model_override, route,
+        )
+        resp = translate_response(upstream, ctx)
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     logger.info(
-        "[%s] %s -> %s (%s) [responses] | %s | %dms",
-        schedule_name, model_name, provider.name, display_model, resp.status_code, elapsed_ms,
+        "[%s] %s -> %s (%s) [%s] | %s | %dms",
+        schedule_name, model_name, provider.name, display_model, wire_label,
+        resp.status_code, elapsed_ms,
     )
     return resp
 

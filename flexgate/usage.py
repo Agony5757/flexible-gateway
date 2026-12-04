@@ -43,6 +43,10 @@ the CLI can render one unified summary and ``--json`` consumers get
 structured fields. Data a platform did not report
 (the "?" cases) stays None: an unknown balance is displayed as 0% and an
 unknown reset time means no countdown is active.
+
+A key listed under several providers (typically a ``wire: responses``
+provider next to its Anthropic-wire twin) is queried once and reported
+under a single owner — see ``_owner_plan`` / ``duplicate_providers``.
 """
 
 from __future__ import annotations
@@ -625,6 +629,67 @@ def _find_adapter(base_url: str, entry: ApiKey):
     return None, None
 
 
+def _key_has_adapter(provider: ProviderConfig, entry: ApiKey) -> bool:
+    if any(marker in provider.base_url for marker in _PROBE_ONLY_MARKERS):
+        return False
+    adapter, _ = _find_adapter(provider.base_url, entry)
+    return adapter is not None
+
+
+def _owner_plan(config: GatewayConfig) -> tuple[dict[str, list[int]], dict[str, list[str]]]:
+    """Give every key exactly one reporting provider.
+
+    The same key is often listed under two providers — a native Responses
+    provider next to its Anthropic-wire twin (zai-responses/zhipu,
+    kimi-responses/kimi) — and both would query the same account and print the
+    same quota. Ownership goes to the entry that can report real numbers: a
+    provider with a usage adapter beats a probe-only one, an Anthropic-wire
+    provider beats a Responses-wire one, then config order decides.
+
+    Returns ``(owned, duplicates)``: the key indices each provider must query,
+    and for every provider the names of the providers already reporting the
+    keys it does not own.
+    """
+    order = {name: i for i, name in enumerate(config.providers)}
+    candidates: dict[str, list[tuple[tuple, str, int]]] = {}
+    for name, provider in config.providers.items():
+        for index, entry in enumerate(provider.api_keys):
+            if is_placeholder_key(entry.key):
+                continue  # local config state, never queried and never deduped
+            priority = (
+                0 if _key_has_adapter(provider, entry) else 1,
+                0 if provider.wire != "responses" else 1,
+                order[name],
+                index,
+            )
+            candidates.setdefault(entry.key, []).append((priority, name, index))
+
+    owner: dict[str, tuple[str, int]] = {}
+    for key, entries in candidates.items():
+        entries.sort()
+        owner[key] = (entries[0][1], entries[0][2])
+
+    owned: dict[str, list[int]] = {name: [] for name in config.providers}
+    covered: dict[str, set[str]] = {}
+    for name, provider in config.providers.items():
+        for index, entry in enumerate(provider.api_keys):
+            if is_placeholder_key(entry.key):
+                owned[name].append(index)
+                continue
+            holds = owner[entry.key]
+            if holds == (name, index):
+                owned[name].append(index)
+            elif holds[0] != name:
+                covered.setdefault(name, set()).add(holds[0])
+    duplicates = {name: sorted(owners) for name, owners in covered.items()}
+    return owned, duplicates
+
+
+def duplicate_providers(config: GatewayConfig) -> dict[str, list[str]]:
+    """Providers whose keys are (partly) reported under another provider."""
+    return _owner_plan(config)[1]
+
+
 async def _probe_chat(
     client: httpx.AsyncClient, provider: ProviderConfig, key: str, timeout: float
 ) -> tuple[list[str], str | None]:
@@ -756,24 +821,33 @@ async def check_all_usage(
 ) -> dict[str, list[UsageResult]]:
     """Query usage for every key of every provider, concurrently.
 
+    A key listed under several providers is queried once and reported under a
+    single owner (see ``_owner_plan``); a provider whose every key is owned
+    elsewhere is left out of the result entirely.
+
     Keys whose previous check hard-failed are served from the failure cache
     (marked `skipped`) unless `force` is set; the cache is updated afterwards.
     """
     results: dict[str, list[UsageResult]] = {}
     cache = _load_fail_cache()
     view: dict[str, dict] = {} if force else cache
+    owned, _duplicates = _owner_plan(config)
     async with httpx.AsyncClient() as client:
         tasks = []
         refs: list[tuple[str, int]] = []
         for name, provider in config.providers.items():
-            results[name] = [None] * len(provider.api_keys)  # type: ignore[list-item]
-            for index, entry in enumerate(provider.api_keys):
+            indices = owned.get(name) or []
+            if not indices:
+                continue
+            results[name] = []
+            for index in indices:
+                entry = provider.api_keys[index]
                 tasks.append(_check_key_cached(client, provider, entry, index, timeout, view, cache))
                 refs.append((name, index))
         done = await asyncio.gather(*tasks)
     changed = False
     for (name, index), (result, touched) in zip(refs, done):
-        results[name][index] = result
+        results[name].append(result)
         changed = changed or touched
     if changed:
         _save_fail_cache(cache)

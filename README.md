@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/flexgate)](https://pypi.org/project/flexgate/)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://agony5757.github.io/flexible-gateway/)
 
-本地 Anthropic API 网关，根据请求中的 model 名称自动路由到不同的 provider。同时提供 Claude Code settings.json 的自动管理功能，并通过 `/v1/responses` 透传支持 Codex CLI（GLM、Kimi 等 Responses 兼容上游）。
+本地 Anthropic API 网关，根据请求中的 model 名称自动路由到不同的 provider。同时提供 Claude Code settings.json 的自动管理功能，并通过 `/v1/responses` 支持 Codex CLI：Responses 兼容上游（z.ai、Kimi 等）直接透传，其余 anthropic wire 的 provider（智谱、MiniMax、小米、DeepSeek 等）由网关做协议转换。
 
 完整文档见 **[agony5757.github.io/flexible-gateway](https://agony5757.github.io/flexible-gateway/)**（Sphinx 构建，源文件在 `docs/`，随 main 分支自动发布）。
 
@@ -16,16 +16,35 @@ Claude Code → localhost:8765 → opus  → z.ai (glm-5.1)
                            → sonnet → minimax (MiniMax-M3)
                            → haiku  → minimax (MiniMax-M3)
 
-Codex CLI  → localhost:8765/v1/responses → glm-5.3 → z.ai (Responses API)
-                                      → k3.1-pro → kimi.com (Responses API)
+Codex CLI  → localhost:8765/v1/responses → glm-5.3   → z.ai (Responses API，原生透传)
+                                      → k3.1-pro  → kimi.com (Responses API，原生透传)
+                                      → MiniMax-M4 → minimax (协议转换)
+                                      → mimo-v2.6-pro → xiaomi (协议转换)
+                                      → deepseek-flash → deepseek (协议转换)
 ```
 
 ### Codex CLI 支持
 
 Codex CLI（≥0.84）只说 OpenAI Responses 协议（`wire_api = "chat"` 已被移除）。flexgate 的
-`POST /v1/responses` 端点按同样的 model 正则路由，透传到声明了 `wire: responses` 的 provider
-（z.ai `https://api.z.ai/api/v1`、Kimi `https://api.kimi.com/coding/v1` 等），key 轮换/调度/
-热重载全部复用。不做协议转换：路由命中 anthropic wire 的 provider 时返回结构化 `wire_mismatch` 错误。
+`POST /v1/responses` 端点按同样的 model 正则路由，key 轮换/调度/热重载全部复用：
+
+- 路由命中声明了 `wire: responses` 的 provider（z.ai `https://api.z.ai/api/v1`、
+  Kimi `https://api.kimi.com/coding/v1` 等）时**原样透传**，不做任何改写；
+- 路由命中 anthropic wire 的 provider（智谱、MiniMax、小米 MiMo、DeepSeek 等只提供
+  `{base_url}/v1/messages` 的上游）时，网关做**协议转换**：Responses 请求 → Anthropic
+  Messages 请求，Anthropic 回答（JSON 与 SSE）→ Responses 回答。因此 Codex CLI 可以直接
+  用这些 provider 的模型，无需它们自己支持 Responses。
+
+转换覆盖：`instructions`/system 消息 → `system`；input items（消息、`function_call`、
+`function_call_output`、`input_image`、`input_file`）→ `messages`；`max_output_tokens` →
+`max_tokens`（缺省 8192）；`tools`（`function` / `local_shell` / `custom`）→ Anthropic
+`tools`；`tool_choice` / `parallel_tool_calls` → Anthropic `tool_choice`；上游 `text` /
+`thinking` / `tool_use` 块 → `message` / `reasoning` / `function_call`（custom 工具为
+`custom_tool_call`）item；`stop_reason: max_tokens` → `status: incomplete`；usage 含缓存
+token 折算进 `input_tokens` / `input_tokens_details.cached_tokens`。流式按
+`response.created` → 逐 item 的 added/delta/done → `response.completed` 重新成帧，上游
+流被截断时也会发出终止事件。`reasoning.effort`、`include`、`store`、
+`previous_response_id` 等字段被忽略（上游无对应能力）。
 
 `~/.codex/config.toml` 接入方式（配合 `~/.codex/models.json` 模型目录）：
 
@@ -41,16 +60,22 @@ wire_api = "responses"
 experimental_bearer_token = "gateway"   # 占位符，网关替换为真实 key
 ```
 
-对应 `config.yaml` 片段：
+对应 `config.yaml` 片段（原生透传 + 协议转换两种 provider 混用）：
 
 ```yaml
 providers:
-  zai-responses:
+  zai-responses:                 # 原生 Responses 上游：透传
     base_url: "https://api.z.ai/api/v1"
     wire: responses
     api_keys:
       - "your-glm-api-key"
     available_models: ["glm-5.3", "glm-5.3-flash"]
+
+  minimax:                       # anthropic wire：/v1/responses 走协议转换
+    base_url: "https://api.minimaxi.com/anthropic"
+    api_keys:
+      - "your-minimax-api-key"
+    available_models: ["MiniMax-M4"]
 
 routes:
   - pattern: "^glm-5\\.3-flash"
@@ -59,6 +84,8 @@ routes:
   - pattern: "^glm-"
     provider: zai-responses
     model: "glm-5.3"
+  - pattern: "^MiniMax"
+    provider: minimax          # Codex 里用 MiniMax-M4 即可
 ```
 
 > **运行原则：持久化只走 service。** Linux 上的持久化 serve 只由 systemd 用户服务
@@ -221,6 +248,13 @@ Usage (timeout 15s per key)
 时间 `?` → `—`（无倒计时，窗口未计数）。`--verbose` 显示原始明细；
 `--json` 输出结构化数据（见下）。
 
+**同一个 key 只查一次、只显示一次**：一个 key 同时挂在两个 provider 下时
+（典型场景：原生 Responses 的 `zai-responses` 与 anthropic wire 的 `zhipu`
+共用同一批 key），查询会归到一个「归属」provider（优先有专用用量接口的、
+再优先 anthropic wire 的），另一个 provider 不再重复查询，只显示一行提示
+（如 `zai-responses  same key(s) already shown under zhipu`）；
+`--json` 里对应 `duplicates` 字段。
+
 各平台的用量查询方式差异很大，flexgate 按 `base_url` 自动选择适配器
 （GLM 平台还按 key 条目是否配置 `organization`/`project` 区分个人版/团队版）：
 
@@ -246,7 +280,7 @@ Usage (timeout 15s per key)
 
 ### HTTP API（图像生成与结构化错误）
 
-除 `POST /v1/messages` 和 `POST /v1/responses`（OpenAI Responses 透传，Codex CLI 用）外，网关还提供 OpenAI 兼容的图像生成端点
+除 `POST /v1/messages` 和 `POST /v1/responses`（OpenAI Responses，Codex CLI 用；原生透传或协议转换）外，网关还提供 OpenAI 兼容的图像生成端点
 `POST /v1/images/generations`：自动发现配置中的 MiniMax provider，把请求
 翻译为 MiniMax `image-01` 文生图（模型名提示如 `gpt-image`/`dall-e` 均可，
 `size` 钳制到 512–2048 的 8 倍数，响应为 `data[].b64_json`）。
@@ -438,7 +472,7 @@ routes:                          # 从上到下匹配，首个命中生效
 |------|------|
 | `server.host/port` | 网关监听地址 |
 | `providers.<name>.base_url` | Provider 的 API 地址 |
-| `providers.<name>.wire` | 上游协议：`anthropic`（默认，`{base_url}/v1/messages` + x-api-key）或 `responses`（`{base_url}/responses` + Bearer，Codex 用，需 Responses 兼容上游） |
+| `providers.<name>.wire` | 上游协议：`anthropic`（默认，`{base_url}/v1/messages` + x-api-key）或 `responses`（`{base_url}/responses` + Bearer，原生 Responses 上游）。`/v1/responses` 请求命中 anthropic wire 的 provider 时由网关做协议转换 |
 | `providers.<name>.api_keys` | API key 列表（一个或多个，互为 fallback）；每项为 key 字符串或 `{key, note}`（`note` 是备注）。智谱团队版 key 还可加 `organization`/`project`（团队组织/项目 ID），供 `flexgate usage` 查询团队套餐额度 |
 | `providers.<name>.available_models` | 该 provider 的可用模型列表，首个条目作为路由省略 `model` 时的回退模型 |
 | `claude_settings.*` | 写入 settings.json 的模型和超时配置 |

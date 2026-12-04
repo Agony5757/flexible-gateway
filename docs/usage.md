@@ -25,6 +25,27 @@
 如果某平台的专用接口调用失败，flexgate 会自动退化为 minimal probe 再试
 一次。
 
+## 同一个 key 只查一次
+
+一个 key 同时挂在两个 provider 下时（典型场景：原生 Responses 的
+`zai-responses` 与 anthropic wire 的 `zhipu` 共用同一批 key），两个 provider
+查询的是同一个账号，会打印两遍同样的额度。flexgate 因此给每个 key 指定
+唯一「归属」provider，按以下顺序挑选：
+
+1. 有专用用量接口的 provider 优先于只能 probe 的；
+2. anthropic wire 的 provider 优先于 `wire: responses` 的；
+3. 配置文件中的先后顺序。
+
+未被归属的 provider 不再查询，只显示一行提示：
+
+```text
+  zai-responses  same key(s) already shown under zhipu
+```
+
+`flexgate usage --json` / `status --json` 的 `usage.duplicates` 字段给出
+同样的映射（provider → 已展示这些 key 的 provider 列表）。占位符 key 不参与
+去重（本地状态，不发请求）。
+
 :::{caution}
 用量查询接口多为平台内部接口，可能随时变动；查询结果仅供参考。
 :::

@@ -228,11 +228,15 @@ def _status_json_payload(config: GatewayConfig, config_path: str, args: argparse
         "routes": _routes_json(config),
     }
     if not getattr(args, "no_usage", False):
-        from flexgate.usage import run_usage_check
+        from flexgate.usage import duplicate_providers, run_usage_check
 
         timeout = getattr(args, "usage_timeout", 15.0)
         usage = run_usage_check(config, timeout=timeout)
-        payload["usage"] = _usage_section_json(usage, timeout, verbose=getattr(args, "verbose", False))
+        payload["usage"] = _usage_section_json(
+            usage, timeout,
+            verbose=getattr(args, "verbose", False),
+            duplicates=duplicate_providers(config),
+        )
     return payload
 
 
@@ -250,14 +254,16 @@ def cmd_usage(args: argparse.Namespace) -> None:
     verbose = getattr(args, "verbose", False)
 
     if _wants_json(args):
-        from flexgate.usage import run_usage_check
+        from flexgate.usage import duplicate_providers, run_usage_check
 
         usage = run_usage_check(config, timeout=timeout, force=force)
         payload = {
             "ok": True,
             "version": __version__,
             "force": force,
-            **_usage_section_json(usage, timeout, verbose=verbose),
+            **_usage_section_json(
+                usage, timeout, verbose=verbose, duplicates=duplicate_providers(config)
+            ),
         }
         _emit_json(payload)
         return
@@ -267,7 +273,9 @@ def cmd_usage(args: argparse.Namespace) -> None:
                  time_format=getattr(args, "time_format", "dhm"))
 
 
-def _usage_section_json(usage: dict, timeout: float, *, verbose: bool = False) -> dict:
+def _usage_section_json(
+    usage: dict, timeout: float, *, verbose: bool = False, duplicates: dict | None = None
+) -> dict:
     """Shared usage payload for `usage --json` and `status --json`."""
     from flexgate.usage import result_to_dict
 
@@ -275,6 +283,7 @@ def _usage_section_json(usage: dict, timeout: float, *, verbose: bool = False) -
     return {
         "timeout": timeout,
         "skipped": sum(1 for results in usage.values() for r in results if r.skipped),
+        "duplicates": duplicates or {},
         "providers": [
             {
                 "provider": name,
@@ -309,10 +318,19 @@ def _dur_col(wq, time_format: str, now: float) -> str:
     return _format_duration(wq.reset_epoch - now, time_format)
 
 
-def _print_usage_summary(usage: dict, time_format: str) -> None:
+def _print_usage_summary(
+    usage: dict,
+    time_format: str,
+    duplicates: dict | None = None,
+    order: list[str] | None = None,
+) -> None:
     """Unified view: plan, 5h %, weekly %, 5h/weekly reset countdown per key."""
     now = time.time()
-    for name, results in usage.items():
+    for name in order or list(usage):
+        results = usage.get(name)
+        if not results:
+            _print_duplicate_note(name, (duplicates or {}).get(name), whole=True)
+            continue
         print(f"  {_bold(_cyan(name))}")
         rows = []  # (result, key, plan|None, five, weekly, detail|None)
         for r in results:
@@ -342,6 +360,17 @@ def _print_usage_summary(usage: dict, time_format: str) -> None:
                 print(line)
             else:
                 print(f"    {marker} {key.ljust(key_w)}  {_dim(detail)}")
+        _print_duplicate_note(name, (duplicates or {}).get(name))
+
+
+def _print_duplicate_note(name: str, owners: list[str] | None, whole: bool = False) -> None:
+    """One dim line for a provider whose keys are reported under another one."""
+    if not owners:
+        return
+    if whole:
+        print(f"  {_bold(_cyan(name))}  {_dim('same key(s) already shown under ' + ', '.join(owners))}")
+    else:
+        print(f"    {_dim('other key(s) also shown under ' + ', '.join(owners))}")
 
 
 def _print_usage(
@@ -351,24 +380,32 @@ def _print_usage(
     verbose: bool = False,
     time_format: str = "dhm",
 ) -> None:
-    from flexgate.usage import FORCE_HINT, run_usage_check
+    from flexgate.usage import FORCE_HINT, duplicate_providers, run_usage_check
 
     print("\n" + _bold("Usage") + _dim(f" (timeout {timeout:g}s per key)"))
     usage = run_usage_check(config, timeout=timeout, force=force)
+    duplicates = duplicate_providers(config)
+    order = [name for name in config.providers if name in usage or name in duplicates]
     skipped = sum(1 for results in usage.values() for r in results if r.skipped)
     if skipped:
         print(_dim(f"  {skipped} key(s) skipped — last check failed ({FORCE_HINT})"))
     if verbose:
-        _print_usage_verbose(usage)
+        _print_usage_verbose(usage, duplicates, order)
     else:
-        _print_usage_summary(usage, time_format)
+        _print_usage_summary(usage, time_format, duplicates, order)
 
 
-def _print_usage_verbose(usage: dict) -> None:
+def _print_usage_verbose(
+    usage: dict, duplicates: dict | None = None, order: list[str] | None = None
+) -> None:
     """Original per-adapter detail lines (`--verbose`)."""
     from flexgate.usage import FORCE_HINT
 
-    for name, results in usage.items():
+    for name in order or list(usage):
+        results = usage.get(name)
+        if not results:
+            _print_duplicate_note(name, (duplicates or {}).get(name), whole=True)
+            continue
         print(f"  {_bold(_cyan(name))}")
         for r in results:
             marker = _usage_marker(r)
@@ -378,6 +415,7 @@ def _print_usage_verbose(usage: dict) -> None:
                     print(f"        {_dim(line)}")
                 else:
                     print(f"        {line if r.ok else _red(line)}")
+        _print_duplicate_note(name, (duplicates or {}).get(name))
 
 
 # ── settings subcommands ────────────────────────────────────────────
