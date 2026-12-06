@@ -60,9 +60,10 @@ logger = logging.getLogger("flexgate.responses")
 
 # Anthropic requires max_tokens; Responses clients may omit max_output_tokens.
 DEFAULT_MAX_TOKENS = 8192
-_MINIMAX_EFFORT_MODELS = {"minimax-m4", "minimax-m3.1-flash"}
+_MINIMAX_EFFORT_MODELS = {"minimax-m4"}
 _MODEL_OUTPUT_BUDGETS = {
     **dict.fromkeys(_MINIMAX_EFFORT_MODELS, 65536),
+    "glm-5.4": 32768,
     "glm-5.3": 32768,
     "glm-5.3-flash": 32768,
 }

@@ -37,13 +37,13 @@ Codex CLI（≥0.84）只说 OpenAI Responses 协议（`wire_api = "chat"` 已�
 
 转换覆盖：`instructions`/system 消息 → `system`；input items（消息、`function_call`、
 `function_call_output`、`input_image`、`input_file`）→ `messages`；`max_output_tokens` →
-`max_tokens`（缺省时 MiniMax-M4 / M3.1-Flash 为 65,536，GLM-5.3 / 5.3-Flash 为 32,768，其他模型为 8,192）；`tools`（`function` / `local_shell` / `custom`）→ Anthropic
+`max_tokens`（缺省时 MiniMax-M4 为 65,536，GLM-5.4 / 5.3 / 5.3-Flash 为 32,768，其他模型为 8,192）；`tools`（`function` / `local_shell` / `custom`）→ Anthropic
 `tools`；`tool_choice` / `parallel_tool_calls` → Anthropic `tool_choice`；上游 `text` /
 `thinking` / `tool_use` 块 → `message` / `reasoning` / `function_call`（custom 工具为
 `custom_tool_call`）item；`stop_reason: max_tokens` → `status: incomplete`；usage 含缓存
 token 折算进 `input_tokens` / `input_tokens_details.cached_tokens`。流式按
 `response.created` → 逐 item 的 added/delta/done → `response.completed` 重新成帧，上游
-流被截断时也会发出终止事件。MiniMax-M4 和 MiniMax-M3.1-Flash 将 `reasoning.effort` 转为 `output_config.effort`；省略时由上游选择强度。其他模型沿用原有的强度处理。`include`、`store`、
+流被截断时也会发出终止事件。MiniMax-M4 将 `reasoning.effort` 转为 `output_config.effort`；省略时由上游选择强度。其他模型沿用原有的强度处理。`include`、`store`、
 `previous_response_id` 等字段被忽略（上游无对应能力）。
 
 `~/.codex/config.toml` 接入方式（配合 `~/.codex/models.json` 模型目录）：

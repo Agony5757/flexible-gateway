@@ -43,13 +43,14 @@ class DispatchTranslationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["output_config"]["effort"] for r in sent], ["low", "low"])
 
     def test_defaults_are_model_specific(self):
-        for model, limit in [("MiniMax-M3.1-Flash", 65536), ("glm-5.3", 32768),
-                             ("glm-5.3-flash", 32768), ("other", 8192)]:
+        for model, limit in [("MiniMax-M4", 65536), ("glm-5.4", 32768),
+                             ("glm-5.3", 32768), ("glm-5.3-flash", 32768),
+                             ("MiniMax-M3.1-Flash", 8192), ("other", 8192)]:
             with self.subTest(model=model):
                 req, _ = responses_request_to_anthropic({"model": model, "input": "test"})
                 self.assertEqual(req["max_tokens"], limit)
                 self.assertNotIn("output_config", req)
-        for model in ("MiniMax-M3", "other"):
+        for model in ("MiniMax-M3", "MiniMax-M3.1-Flash", "other"):
             req, _ = responses_request_to_anthropic({
                 "model": model, "input": "test", "reasoning": {"effort": "xhigh"},
             })
@@ -57,7 +58,7 @@ class DispatchTranslationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_caller_controls(self):
         for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
-            body = {"model": "MiniMax-M3.1-Flash", "input": "test",
+            body = {"model": "MiniMax-M4", "input": "test",
                     "reasoning": {"effort": effort}, "max_output_tokens": 777}
             req, _ = responses_request_to_anthropic(body)
             self.assertEqual(req["output_config"]["effort"], "low" if effort == "minimal" else effort)
