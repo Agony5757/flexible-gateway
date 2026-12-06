@@ -13,7 +13,7 @@
 
 | 平台 | 查询方式 | 说明 |
 |------|----------|------|
-| MiniMax（api.minimaxi.com / api.minimax.io） | `GET /v1/api/openplatform/coding_plan/remains`（Bearer 认证，复用 provider key） | 官方 token plan 接口，返回 5 小时窗口和周窗口的**剩余**次数（注意响应里 `*_usage_count` 字段实际是剩余量） |
+| MiniMax（api.minimaxi.com / api.minimax.io） | `GET /v1/api/openplatform/coding_plan/remains`（Bearer 认证，复用 provider key） | 优先读取文本池 `general` 的五小时和周剩余百分比；兼容旧池 `MiniMax-M*`。仅有次数时按 `*_usage_count / *_total_count` 算剩余比例，已用次数为总数减剩余次数。 |
 | Kimi Code（api.kimi.com） | `GET {base}/v1/usages`（Bearer 认证，复用 provider key） | 未公开文档、与 Kimi Code CLI `/usage` 相同的接口，返回周配额、5 小时滚动窗口剩余量和并发上限 |
 | GLM 个人版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit`（Authorization 直接带 key） | 未公开文档、但 z.ai 官方 coding 插件在用的接口，返回各窗口已用百分比与重置时间。z.ai 和智谱（bigmodel.cn）是同一账号体系，**两个端点都响应**此接口。仅对 GLM Coding Plan 个人订阅有效：按量付费 key 或团队 key 会返回"当前用户不存在coding plan"并退化为 probe（团队 key 需在条目上配 `organization`/`project`） |
 | GLM 团队版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit?type=2`，带 `bigmodel-organization`/`bigmodel-project` 头（取自 key 条目的 `organization`/`project` 字段） | 同一 monitor 接口的团队版变体，返回 5 小时/每周窗口的积分用量（绝对值 + 百分比 + 重置时间）；另查 `querySubscribeDetail` 显示套餐名与有效期。**两个端点都响应**；key 条目未配 `organization`/`project` 时按个人版 key 处理 |

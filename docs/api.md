@@ -43,7 +43,8 @@ OpenAI Responses API 端点，Codex CLI 用的协议。请求体中的 `model` �
   |----------------|----------------|
   | `instructions`、system/developer 消息 | `system` |
   | input items（消息 / `function_call` / `function_call_output` / `input_image` / `input_file`） | `messages`（相邻同角色合并，工具结果并入同一条 user 消息） |
-  | `max_output_tokens` | `max_tokens`（缺省 8192） |
+  | `max_output_tokens` | `max_tokens`。显式正整数原样转发；缺省时按实际路由模型选取，MiniMax-M4 / M3.1-Flash 用 65,536，GLM-5.3 / 5.3-Flash 用 32,768，其他模型用 8,192。 |
+  | `reasoning.effort` | MiniMax-M4、MiniMax-M3.1-Flash 转为 `output_config.effort`。`low/medium/high/xhigh/max` 原样转发，`minimal` 对应 `low`，显式禁用或无效值返回 400；缺省时沿用上游默认值。其他模型忽略此字段。 |
   | `tools`：`function` / `local_shell` / `custom` | `tools`（`input_schema`） |
   | `tool_choice`（`none` 时整体去掉 tools）、`parallel_tool_calls: false` | `tool_choice`（含 `disable_parallel_tool_use`） |
   | `temperature` / `top_p` | 同名（temperature 钳制到 0–1） |
@@ -62,7 +63,7 @@ OpenAI Responses API 端点，Codex CLI 用的协议。请求体中的 `model` �
   → `response.completed`（或 `response.incomplete` / `response.failed`）重新
   成帧，`sequence_number` 连续；上游流被截断或中途报错时也会发出终止事件。
   上游返回非 200 时保留原状态码与错误体（key fallback 行为不变）。
-- **忽略的字段**：`reasoning.effort`、`include`、`store`、`previous_response_id`、
+- **忽略的字段**：`include`、`store`、`previous_response_id`、
   `metadata`、`truncation`、`text.format` 等（上游无对应能力）；`input` 中的
   `reasoning` item 不会回放给上游。
 - **多模态**：`input_image` 会转成 Anthropic image 块，因此

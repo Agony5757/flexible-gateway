@@ -245,13 +245,6 @@ def _pct_from_counts(part, total) -> float | None:
     return max(0.0, min(100.0, part_f / total_f * 100.0))
 
 
-def _remaining_from_used_counts(used, total) -> float | None:
-    try:
-        return float(total) - float(used)
-    except (TypeError, ValueError):
-        return None
-
-
 def _epoch_ms(value) -> float | None:
     """Epoch milliseconds → epoch seconds; None when missing/invalid/zero."""
     if not value:
@@ -296,6 +289,22 @@ async def _get_json(
 # ── platform adapters ───────────────────────────────────────────────
 
 
+def _minimax_window(row: dict, prefix: str, reset: str, hours: float | None = None) -> WindowQuota:
+    quota = WindowQuota(window_hours=hours, reset_epoch=_epoch_ms(row.get(reset)))
+    quota.remaining_percent = _clamp_pct(row.get(f"{prefix}_remaining_percent"))
+    # Despite its name, usage_count is the remaining count in the upstream JSON.
+    try:
+        total = float(row[f"{prefix}_total_count"])
+        remaining = float(row[f"{prefix}_usage_count"])
+    except (KeyError, TypeError, ValueError):
+        return quota
+    if total > 0 and 0 <= remaining <= total:
+        quota.used_text = f"{total - remaining:g}/{total:g}"
+        if quota.remaining_percent is None:
+            quota.remaining_percent = _pct_from_counts(remaining, total)
+    return quota
+
+
 async def _usage_minimax(
     client: httpx.AsyncClient, provider: ProviderConfig, entry: ApiKey, timeout: float
 ) -> tuple[list[str], QuotaInfo | None, str | None]:
@@ -308,45 +317,23 @@ async def _usage_minimax(
     base_resp = data.get("base_resp", {})
     if base_resp.get("status_code", 0) != 0:
         return [], None, f"platform error {base_resp.get('status_code')}: {base_resp.get('status_msg', '')}"
-    lines: list[str] = []
+    # General is the current text pool. Older count-based plans call it MiniMax-M*.
+    rows = {row.get("model_name"): row for row in data.get("model_remains", [])
+            if isinstance(row, dict) and isinstance(row.get("model_name"), str)}
+    row = rows.get("general") or rows.get("MiniMax-M*")
     quota = QuotaInfo()
-    for entry in data.get("model_remains", []):
-        if not isinstance(entry, dict):
-            continue
-        # model_remains also carries non-text quotas ("video", ...); only the
-        # "general" entry describes the text/coding model quota.
-        if entry.get("model_name") != "general":
-            continue
-        parts = []
-        # The text plan reports counts as 0/0; usage is only exposed via the
-        # *_remaining_percent fields, so prefer counts when present, else percent.
-        total = entry.get("current_interval_total_count")
-        used = entry.get("current_interval_usage_count")
-        pct = entry.get("current_interval_remaining_percent")
-        five = WindowQuota(window_hours=5.0, reset_epoch=_epoch_ms(entry.get("end_time")))
-        if total:
-            parts.append(f"5h window used {used}/{total} (reset {_fmt_epoch_ms(entry.get('end_time'))})")
-            five.used_text = f"{used}/{total}"
-            five.remaining_percent = _pct_from_counts(_remaining_from_used_counts(used, total), total)
-        elif pct is not None:
-            parts.append(f"5h window remaining {pct}% (reset {_fmt_epoch_ms(entry.get('end_time'))})")
-            five.remaining_percent = _clamp_pct(pct)
-        w_total = entry.get("current_weekly_total_count")
-        w_used = entry.get("current_weekly_usage_count")
-        w_pct = entry.get("current_weekly_remaining_percent")
-        weekly = WindowQuota(reset_epoch=_epoch_ms(entry.get("weekly_end_time")))
-        if w_total:
-            parts.append(f"weekly used {w_used}/{w_total} (reset {_fmt_epoch_ms(entry.get('weekly_end_time'))})")
-            weekly.used_text = f"{w_used}/{w_total}"
-            weekly.remaining_percent = _pct_from_counts(_remaining_from_used_counts(w_used, w_total), w_total)
-        elif w_pct is not None:
-            parts.append(f"weekly remaining {w_pct}% (reset {_fmt_epoch_ms(entry.get('weekly_end_time'))})")
-            weekly.remaining_percent = _clamp_pct(w_pct)
-        quota.five_hour = five
-        quota.weekly = weekly
-        if parts:
-            lines.append("; ".join(parts))
-    return (lines or ["plan active (no text-model quota data)"]), quota, None
+    if row is None:
+        return ["plan active (no text-model quota data)"], quota, None
+    quota.five_hour = _minimax_window(row, "current_interval", "end_time", 5.0)
+    quota.weekly = _minimax_window(row, "current_weekly", "weekly_end_time")
+    parts = []
+    for label, window, reset in (("5h window", quota.five_hour, "end_time"),
+                                 ("weekly", quota.weekly, "weekly_end_time")):
+        if window.remaining_percent is not None:
+            used = f", used {window.used_text}" if window.used_text else ""
+            parts.append(f"{label} remaining {window.remaining_percent:g}%{used} "
+                         f"(reset {_fmt_epoch_ms(row.get(reset))})")
+    return ["; ".join(parts) or "plan active (no text-model quota data)"], quota, None
 
 
 async def _usage_glm_personal(

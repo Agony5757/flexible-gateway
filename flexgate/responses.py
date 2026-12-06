@@ -17,7 +17,8 @@ Responses request                 Anthropic request
 ===============================  ==========================================
 ``instructions``, system/developer ``system``
 input items                      ``messages`` (adjacent same-role merged)
-``max_output_tokens``            ``max_tokens`` (default ``DEFAULT_MAX_TOKENS``)
+``max_output_tokens``            ``max_tokens`` (model-specific default)
+``reasoning.effort``             ``output_config.effort`` on supported MiniMax models
 ``tools`` function/local_shell/  ``tools`` (``input_schema``)
 custom
 ``tool_choice``                  ``tool_choice`` (``none`` drops the tools)
@@ -59,6 +60,17 @@ logger = logging.getLogger("flexgate.responses")
 
 # Anthropic requires max_tokens; Responses clients may omit max_output_tokens.
 DEFAULT_MAX_TOKENS = 8192
+_MINIMAX_EFFORT_MODELS = {"minimax-m4", "minimax-m3.1-flash"}
+_MODEL_OUTPUT_BUDGETS = {
+    **dict.fromkeys(_MINIMAX_EFFORT_MODELS, 65536),
+    "glm-5.3": 32768,
+    "glm-5.3-flash": 32768,
+}
+
+
+def default_max_tokens(model: str) -> int:
+    """Messages requires a budget even when the Responses client leaves it unset."""
+    return _MODEL_OUTPUT_BUDGETS.get(model.casefold(), DEFAULT_MAX_TOKENS)
 
 # Anthropic tool names are restricted to this shape.
 _LOCAL_SHELL_SCHEMA: dict[str, Any] = {
@@ -423,9 +435,21 @@ def responses_request_to_anthropic(
         out["system"] = "\n\n".join(system_parts)
 
     max_tokens = body.get("max_output_tokens")
-    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
-        max_tokens = DEFAULT_MAX_TOKENS
+    if max_tokens is None:
+        max_tokens = default_max_tokens(ctx.model)
+    elif type(max_tokens) is not int or max_tokens <= 0:
+        raise TranslationError("max_output_tokens must be a positive integer")
     out["max_tokens"] = max_tokens
+
+    reasoning = body.get("reasoning")
+    if ctx.model.casefold() in _MINIMAX_EFFORT_MODELS and isinstance(reasoning, dict):
+        effort = reasoning.get("effort")
+        if effort is not None:
+            if effort == "minimal":
+                effort = "low"
+            if effort not in ("low", "medium", "high", "xhigh", "max"):
+                raise TranslationError(f"Unsupported reasoning.effort for {ctx.model}")
+            out["output_config"] = {"effort": effort}
 
     tools = _anthropic_tools(body.get("tools"), ctx)
     choice = body.get("tool_choice")
