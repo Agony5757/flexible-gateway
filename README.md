@@ -223,8 +223,9 @@ Trusted Publisher（repo: `Agony5757/flexible-gateway`，workflow: `release.yml`
 flexgate status                  # providers + fallback 链 + 每个 key 的用量摘要 + 当前路由
 flexgate status --no-usage       # 跳过用量查询，只看配置
 flexgate status --usage-timeout 30
-flexgate usage                   # 只看每个 key 的用量/额度（统一摘要）
+flexgate usage                   # 只看每个 key 的用量/额度（统一摘要，剩余量）
 flexgate usage --usage-timeout 30
+flexgate usage --used            # 窗口百分比显示为已用量（默认 --remain 显示剩余量）
 flexgate usage --force           # 重查上次失败的 key（默认跳过，读缓存）
 flexgate usage --verbose         # 显示各适配器的原始明细（旧行为）
 flexgate usage --time-format hours  # 倒计时格式：dhm（默认）/ hours / minutes
@@ -234,14 +235,15 @@ flexgate usage --time-format hours  # 倒计时格式：dhm（默认）/ hours /
 fallback 链、当前生效的路由，并逐一查询**每个 key** 的用量/额度；
 `flexgate usage` 只输出其中的用量部分。
 
-用量默认输出**统一摘要**——每个 key 一行的套餐名、5h 余额百分比、周余额
-百分比、5h 剩余时间、周用量剩余时间：
+用量默认输出**统一摘要**——每个 key 一行的套餐名、带 `remaining`/`used`
+标签的 5h 与周窗口百分比、5h 剩余时间、周用量剩余时间（百分比是剩余
+还是已用不再有歧义；`--used` 与 `--remain` 互斥，切换显示方向）：
 
 ```text
 Usage (timeout 15s per key)
   zai
-    ✓ #1 cbc4***sL7n [main]  plan pro   5h 88% · 4h 36m   weekly 81% · 6d 16h 15m
-    ✓ #2 302b***RLBh [gsj]   plan max   5h 100% · —   weekly 99% · 6d 17h 46m
+    ✓ #1 cbc4***sL7n [main]  plan pro   5h remaining 88% · 4h 36m   weekly remaining 81% · 6d 16h 15m
+    ✓ #2 302b***RLBh [gsj]   plan max   5h remaining 100% · —   weekly remaining 99% · 6d 17h 46m
 ```
 
 平台未返回的数据（明细里的 `?`）有固定语义：余额 `?` → `0%`；重置

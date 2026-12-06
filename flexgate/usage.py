@@ -38,9 +38,9 @@ queries it with the provider's own API key:
 
 Alongside the human-readable ``lines``, every adapter fills a normalized
 ``QuotaInfo`` (plan name + 5-hour/weekly ``WindowQuota`` with remaining
-percent and reset epoch, plus a ``balance`` text for prepaid credit) so
-the CLI can render one unified summary and ``--json`` consumers get
-structured fields. Data a platform did not report
+percent, used/total text and reset epoch, plus a ``balance`` text for
+prepaid credit) so the CLI can render one unified summary and ``--json``
+consumers get structured fields. Data a platform did not report
 (the "?" cases) stays None: an unknown balance is displayed as 0% and an
 unknown reset time means no countdown is active.
 
@@ -94,7 +94,7 @@ class WindowQuota:
     remaining_percent: float | None = None
     reset_epoch: float | None = None  # epoch seconds
     window_hours: float | None = None  # e.g. 5.0 for a 5-hour window
-    used_text: str | None = None  # raw usage text, e.g. "1513/35000 credits"
+    used_text: str | None = None  # used/total text, e.g. "1513/35000 credits"
 
 
 @dataclass
@@ -245,6 +245,18 @@ def _pct_from_counts(part, total) -> float | None:
     return max(0.0, min(100.0, part_f / total_f * 100.0))
 
 
+def _used_text_from_remaining(remaining, total) -> str | None:
+    """used/total text derived from a platform's remaining/total counts."""
+    try:
+        rem = float(remaining)
+        tot = float(total)
+    except (TypeError, ValueError):
+        return None
+    if tot <= 0 or not 0 <= rem <= tot:
+        return None
+    return f"{tot - rem:g}/{tot:g}"
+
+
 def _epoch_ms(value) -> float | None:
     """Epoch milliseconds → epoch seconds; None when missing/invalid/zero."""
     if not value:
@@ -298,8 +310,9 @@ def _minimax_window(row: dict, prefix: str, reset: str, hours: float | None = No
         remaining = float(row[f"{prefix}_usage_count"])
     except (KeyError, TypeError, ValueError):
         return quota
-    if total > 0 and 0 <= remaining <= total:
-        quota.used_text = f"{total - remaining:g}/{total:g}"
+    used_text = _used_text_from_remaining(remaining, total)
+    if used_text is not None:
+        quota.used_text = used_text
         if quota.remaining_percent is None:
             quota.remaining_percent = _pct_from_counts(remaining, total)
     return quota
@@ -545,7 +558,7 @@ async def _usage_kimi(
         quota.weekly = WindowQuota(
             remaining_percent=_pct_from_counts(weekly.get("remaining"), weekly.get("limit")),
             reset_epoch=_epoch_from_iso(weekly.get("resetTime")),
-            used_text=f"{weekly.get('remaining', '?')}/{weekly['limit']}",
+            used_text=_used_text_from_remaining(weekly.get("remaining"), weekly.get("limit")),
         )
     for limit in data.get("limits", []):
         if not isinstance(limit, dict):
@@ -571,7 +584,7 @@ async def _usage_kimi(
                 remaining_percent=_pct_from_counts(detail.get("remaining"), detail.get("limit")),
                 reset_epoch=_epoch_from_iso(detail.get("resetTime")),
                 window_hours=hours,
-                used_text=f"{detail.get('remaining', '?')}/{detail.get('limit', '?')}",
+                used_text=_used_text_from_remaining(detail.get("remaining"), detail.get("limit")),
             )
     parallel = (data.get("parallel") or {}).get("limit")
     if parallel:
@@ -851,7 +864,8 @@ def result_to_dict(result: UsageResult, *, verbose: bool = False, now: float | N
     """One UsageResult as a JSON-ready dict.
 
     Semantics for missing platform data: an unknown remaining percent is
-    reported as 0.0; an unknown reset time yields null (no countdown active).
+    reported as 0.0 (used_percent mirrors it as 100.0); an unknown reset
+    time yields null (no countdown active).
     """
     now = time.time() if now is None else now
 
@@ -861,6 +875,7 @@ def result_to_dict(result: UsageResult, *, verbose: bool = False, now: float | N
         pct = wq.remaining_percent if wq.remaining_percent is not None else 0.0
         out: dict = {
             "remaining_percent": round(pct, 1),
+            "used_percent": round(100.0 - pct, 1),
             "remaining_seconds": (
                 max(0, int(wq.reset_epoch - now)) if wq.reset_epoch is not None else None
             ),

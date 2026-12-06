@@ -4,8 +4,10 @@
 两者的第一行都会显示本地系统时间（`usage` 单独一行；`status` 附在首行
 版本号旁），标注本次快照的生成时刻。
 默认输出**统一摘要**：每个 key 一行，包含套餐名、5 小时窗口余额百分比、
-周窗口余额百分比、5 小时窗口剩余时间（距重置的倒计时）和周用量剩余时间；
-`--verbose` 才显示各适配器的原始明细。
+周窗口余额百分比、5 小时窗口剩余时间（距重置的倒计时）和周用量剩余时间。
+窗口百分比一律带 **`remaining` / `used` 标签**，不再需要猜数字是剩余还是
+已用：默认显示剩余量（`--remain`），`flexgate usage --used` 改为显示已用量
+（= 100 − 剩余）。`--verbose` 才显示各适配器的原始明细。
 
 各平台的查询方式差异很大（有的平台根本没有可用的接口），flexgate 按
 `base_url` 自动选择适配器；GLM 平台（z.ai / bigmodel.cn）还结合 key 条目
@@ -52,8 +54,8 @@
 
 Usage (timeout 15s per key)
   zhipu
-    ✓ #1 cbc4***sL7n [main]  plan pro   5h 88% · 4h 36m   weekly 81% · 6d 16h 15m
-    ✓ #2 302b***RLBh [gsj]   plan max   5h 100% · —   weekly 99% · 6d 17h 46m
+    ✓ #1 cbc4***sL7n [main]  plan pro   5h remaining 88% · 4h 36m   weekly remaining 81% · 6d 16h 15m
+    ✓ #2 302b***RLBh [gsj]   plan max   5h remaining 100% · —   weekly remaining 99% · 6d 17h 46m
   deepseek
     ✓ #1 sk-c***9e13 [official]  balance 489.61 CNY
   ustc
@@ -62,7 +64,10 @@ Usage (timeout 15s per key)
 
 - **plan**：套餐名（GLM 个人版的 pro/max、GLM 团队版的套餐名、Kimi 的会员等级）；
   平台不提供时显示 `—`。
-- **5h / weekly 百分比**：窗口**剩余**百分比（≤25% 黄色、≤10% 红色）。
+- **5h / weekly 百分比**：带 `remaining`（剩余）标签的窗口百分比；
+  `flexgate usage --used` 换成带 `used` 标签的已用百分比（= 100 − 剩余），
+  `--remain`（默认）与 `--used` 互斥。颜色始终按**剩余**量警示：
+  剩余 ≤25% 黄色、≤10% 红色（`--used` 视图下即已用 ≥75% / ≥90%）。
 - **倒计时**：距窗口重置的剩余时间。`--time-format` 控制格式：
   - `dhm`（默认）：`4d 4h 23m` / `2h 47m` / `23m`
   - `hours`：`52.1h`
@@ -75,7 +80,7 @@ Usage (timeout 15s per key)
 平台有时不返回某项数据（verbose 明细里显示 `?`）。统一摘要按如下处理：
 
 - **余额 `?` → `0%`**：平台没有报余额时按 0 计（如 Kimi 的
-  `weekly remaining ?/100`）。
+  `weekly remaining ?/100`）；`--used` 视图下相应显示 `100%`。
 - **重置时间 `?` → `—`（无倒计时）**：平台没有返回重置时间通常表示
   窗口未激活、没有正在进行的计数（如 z.ai / 智谱 5h 窗口用量为 0 时）。
   JSON 输出中对应字段为 `null`。
@@ -128,12 +133,14 @@ Usage (timeout 15s per key)
           "plan": null,
           "five_hour": {
             "remaining_percent": 100.0,
+            "used_percent": 0.0,
             "remaining_seconds": 9241,
             "reset_at": "2026-10-07T20:00:00+08:00",
             "window_hours": 5.0
           },
           "weekly": {
             "remaining_percent": 99.0,
+            "used_percent": 1.0,
             "remaining_seconds": 369241,
             "reset_at": "2026-10-12T00:00:00+08:00"
           }
@@ -144,11 +151,14 @@ Usage (timeout 15s per key)
 }
 ```
 
-- 字段语义与统一摘要一致：余额未知 → `remaining_percent: 0.0`；
-  重置时间未知 → `remaining_seconds`/`reset_at` 为 `null`。
+- 字段语义与统一摘要一致：余额未知 → `remaining_percent: 0.0`
+  （`used_percent` 相应为 `100.0`）；重置时间未知 →
+  `remaining_seconds`/`reset_at` 为 `null`。
+- `used_percent` 恒等于 `100 − remaining_percent`，两个方向都不用再猜。
 - DeepSeek 的余额在顶层 `balance` 字段（如 `"487.77 CNY"`，多币种以
   ` · ` 连接）。
-- 平台额外信息保留在 `window_hours`（如 5.0）和 `used`（原始用量文本）。
+- 平台额外信息保留在 `window_hours`（如 5.0）和 `used`（已用/总量文本，
+  如 `"264/35000 credits"` 或 `"37/100"`）。
 - key 一律掩码显示，永不输出明文。
 
 ## 查询失败缓存与 `--force`

@@ -270,7 +270,8 @@ def cmd_usage(args: argparse.Namespace) -> None:
 
     print(_dim(_now_str()))
     _print_usage(config, timeout, force=force, verbose=verbose,
-                 time_format=getattr(args, "time_format", "dhm"))
+                 time_format=getattr(args, "time_format", "dhm"),
+                 quota_view=getattr(args, "quota_view", None) or "remain")
 
 
 def _usage_section_json(
@@ -300,13 +301,15 @@ def _usage_marker(r) -> str:
     return _green("✓") if r.ok else _red("✗")
 
 
-def _pct_col(wq) -> str:
-    """Remaining percent, colored by urgency; unknown → 0% (platform "?")."""
-    value = wq.remaining_percent if (wq is not None and wq.remaining_percent is not None) else 0.0
+def _pct_col(wq, quota_view: str = "remain") -> str:
+    """Window percent in the requested view ("remain" or "used"), colored by
+    how much quota is left; unknown → 0% remaining / 100% used (platform "?")."""
+    remaining = wq.remaining_percent if (wq is not None and wq.remaining_percent is not None) else 0.0
+    value = remaining if quota_view != "used" else 100.0 - remaining
     text = f"{value:.0f}%"
-    if value <= 10:
+    if remaining <= 10:
         return _red(text)
-    if value <= 25:
+    if remaining <= 25:
         return _yellow(text)
     return text
 
@@ -323,9 +326,12 @@ def _print_usage_summary(
     time_format: str,
     duplicates: dict | None = None,
     order: list[str] | None = None,
+    quota_view: str = "remain",
 ) -> None:
-    """Unified view: plan, 5h %, weekly %, 5h/weekly reset countdown per key."""
+    """Unified view: plan, labeled 5h/weekly remaining-or-used percent and
+    reset countdown per key. quota_view picks the percent's direction."""
     now = time.time()
+    word = "remaining" if quota_view != "used" else "used"
     for name in order or list(usage):
         results = usage.get(name)
         if not results:
@@ -355,7 +361,7 @@ def _print_usage_summary(
                     if wq is None:
                         line += f"   {label} —"
                     else:
-                        line += f"   {label} {_pct_col(wq)} · {_dur_col(wq, time_format, now)}"
+                        line += f"   {label} {word} {_pct_col(wq, quota_view)} · {_dur_col(wq, time_format, now)}"
                 print(line)
             else:
                 print(f"    {marker} {key.ljust(key_w)}  {_dim(detail)}")
@@ -374,6 +380,7 @@ def _print_usage(
     force: bool = False,
     verbose: bool = False,
     time_format: str = "dhm",
+    quota_view: str = "remain",
 ) -> None:
     from flexgate.usage import FORCE_HINT, duplicate_providers, run_usage_check
 
@@ -387,7 +394,7 @@ def _print_usage(
     if verbose:
         _print_usage_verbose(usage, duplicates, order)
     else:
-        _print_usage_summary(usage, time_format, duplicates, order)
+        _print_usage_summary(usage, time_format, duplicates, order, quota_view=quota_view)
 
 
 def _print_usage_verbose(
@@ -1499,6 +1506,15 @@ def main() -> None:
     usage_p.add_argument(
         "--time-format", choices=("dhm", "hours", "minutes"), default="dhm",
         help="Countdown format: dhm='4d 4h 23m', hours='52.1h', minutes='3125m'"
+    )
+    usage_view = usage_p.add_mutually_exclusive_group()
+    usage_view.add_argument(
+        "--remain", dest="quota_view", action="store_const", const="remain",
+        help="Show window percentages as remaining quota (default)"
+    )
+    usage_view.add_argument(
+        "--used", dest="quota_view", action="store_const", const="used",
+        help="Show window percentages as used quota instead of remaining"
     )
     _add_json_flag(usage_p)
 

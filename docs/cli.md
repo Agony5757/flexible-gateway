@@ -25,7 +25,7 @@ usage: flexgate [-h] [--config CONFIG] [--version] [--json]
 
 | 命令 | 内容 |
 |------|------|
-| `usage --json [--verbose]` | 每个 key 的套餐名、5h/周窗口剩余百分比与重置倒计时（详见[用量查询](usage.md)） |
+| `usage --json [--verbose]` | 每个 key 的套餐名、5h/周窗口剩余与已用百分比、重置倒计时（详见[用量查询](usage.md)） |
 | `status --json` | 版本、server、providers（掩码 key）、当前路由 + `usage` 字段（`--no-usage` 时缺省） |
 | `doctor --json` / `check --json` | `findings[]`（status/label/detail）与 `summary{ok,warn,fail,skip}`，退出码语义不变 |
 | `update --json [--check]` | 包版本/升级动作、配置 schema 迁移状态、服务 reload 结果与执行日志 |
@@ -83,17 +83,19 @@ flexgate service uninstall           # 停止、禁用并删除 unit
 flexgate status                  # providers + fallback 链 + 每个 key 的用量摘要 + 当前路由
 flexgate status --no-usage       # 跳过用量查询，只看配置
 flexgate status --usage-timeout 30
-flexgate usage                   # 只看每个 key 的用量/额度（统一摘要）
+flexgate usage                   # 只看每个 key 的用量/额度（统一摘要，剩余量）
 flexgate usage --usage-timeout 30
+flexgate usage --used            # 窗口百分比显示为已用量（默认 --remain 显示剩余量）
 flexgate usage --force           # 重查上次失败的 key（默认跳过，读缓存）
 flexgate usage --verbose         # 显示各适配器的原始明细（旧行为）
 flexgate usage --time-format hours  # 倒计时以小时计（dhm / hours / minutes）
 ```
 
 `usage`（及 `status` 的用量段）默认输出**统一摘要**：每个 key 一行的
-套餐名、5h 余额百分比、周余额百分比、5h 剩余时间、周用量剩余时间。
-两者的第一行都会显示本地系统时间（`usage` 单独一行；`status` 附在首行
-版本号旁）。
+套餐名、带 `remaining`/`used` 标签的 5h 与周窗口百分比、5h 剩余时间、
+周用量剩余时间——百分比是剩余还是已用一目了然，`--used`（与 `--remain`
+互斥）切换方向。两者的第一行都会显示本地系统时间（`usage` 单独一行；
+`status` 附在首行版本号旁）。
 平台未返回的 `?` 值按固定语义处理（余额 `?` → `0%`，重置时间 `?` →
 `—` 无倒计时）。字段、JSON 结构与 `?` 语义详见[用量查询](usage.md)。
 
