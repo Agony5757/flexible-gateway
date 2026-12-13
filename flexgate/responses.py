@@ -367,7 +367,7 @@ def _anthropic_tool_choice(choice: Any) -> dict | None:
 
 
 def responses_request_to_anthropic(
-    body: dict, *, model: str | None = None
+    body: dict, *, model: str | None = None, forward_effort: bool = False
 ) -> tuple[dict, TranslationContext]:
     """Translate a Responses create request into an Anthropic Messages request."""
     if not isinstance(body, dict):
@@ -443,7 +443,7 @@ def responses_request_to_anthropic(
     out["max_tokens"] = max_tokens
 
     reasoning = body.get("reasoning")
-    if ctx.model.casefold() in _MINIMAX_EFFORT_MODELS and isinstance(reasoning, dict):
+    if (forward_effort or ctx.model.casefold() in _MINIMAX_EFFORT_MODELS) and isinstance(reasoning, dict):
         effort = reasoning.get("effort")
         if effort is not None:
             if effort == "minimal":

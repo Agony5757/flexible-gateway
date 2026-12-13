@@ -41,11 +41,38 @@ class ApiKey:
     key belongs to (the z.ai and bigmodel.cn endpoints share one account
     system); the usage check passes them as the bigmodel-organization/
     bigmodel-project headers of the team quota query.
+
+    ``unlimited_weekly`` overrides whether the key has an unbounded weekly
+    quota (MiniMax also auto-detects ``current_weekly_status == 3``).
+    ``five_hour_weight`` records relative 5h capacity (e.g. 0.25 for a key
+    with a small 5h bucket compared to peers) so the scheduler protects it.
     """
     key: str
     note: str = ""
     organization: str = ""
     project: str = ""
+    unlimited_weekly: bool | None = None
+    five_hour_weight: float = 1.0
+
+
+PREFIX_STICKY_MODES = ("off", "weak", "strict")
+DEFAULT_PREFIX_CACHE_TTL_SECONDS = 3 * 24 * 3600.0  # 3 days max retention
+
+
+@dataclass
+class SchedulingConfig:
+    """Per-provider quota-aware load balancing and 5h pacing settings."""
+    enabled: bool = False
+    poll_interval_seconds: float = 60.0
+    prefix_sticky: str = "weak"  # "off" | "weak" | "strict"
+    prefix_cache_ttl_seconds: float = DEFAULT_PREFIX_CACHE_TTL_SECONDS
+    prefix_cache_max_entries: int = 512
+    weak_sticky_switch_delay_seconds: float = 5.0
+    spread_new_requests: bool = True
+    five_hour_reserve_percent: float = 5.0
+    five_hour_pace_start_used: float = 20.0
+    max_delay_seconds: float = 30.0
+    cooldown_429_seconds: float = 60.0
 
 
 # Upstream wire protocols. "anthropic" (default) speaks Anthropic Messages
@@ -65,6 +92,7 @@ class ProviderConfig:
     api_keys: list[ApiKey] = field(default_factory=list)
     available_models: list[str] = field(default_factory=list)
     wire: str = "anthropic"
+    scheduling: SchedulingConfig | None = None
 
     @property
     def default_model(self) -> str | None:
@@ -84,6 +112,14 @@ class ProviderConfig:
 
 
 @dataclass
+class RouteTarget:
+    """One (provider, model) member of a multi-target virtual model pool."""
+    provider_name: str
+    model: str | None = None
+    weight: float = 1.0
+
+
+@dataclass
 class RouteConfig:
     pattern: re.Pattern[str]
     provider_name: str
@@ -93,6 +129,18 @@ class RouteConfig:
     # field). The proxy advances it in memory when a key fails and fallback
     # kicks in; a full circle with every key failing returns the last error.
     key_index: int = 0
+    # When True and `model` is omitted, forward the incoming request's model
+    # name verbatim instead of falling back to `available_models[0]`.
+    preserve_model: bool = False
+    # Optional multi-target virtual model pool (e.g. "pro-model" serving
+    # k3.1-pro, glm-5.4, MiniMax-M4 across multiple providers under one
+    # unified quota-aware scheduler).
+    targets: list[RouteTarget] = field(default_factory=list)
+    scheduling: SchedulingConfig | None = None
+
+    @property
+    def is_pool(self) -> bool:
+        return bool(self.targets)
 
 
 @dataclass
@@ -137,14 +185,106 @@ def _parse_hhmm(value: str) -> int:
     return h * 60 + m
 
 
+def _parse_positive_float(label: str, value: object, default: float, *, allow_zero: bool = False) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number (got {value!r})")
+    num = float(value)
+    if (allow_zero and num < 0) or (not allow_zero and num <= 0):
+        bound = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{label} must be {bound} (got {num})")
+    return num
+
+
+def _parse_scheduling(name: str, raw: object) -> SchedulingConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"Provider '{name}': 'scheduling' must be a mapping")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"Provider '{name}': scheduling.enabled must be a boolean")
+
+    sticky_raw = raw.get("prefix_sticky", "weak")
+    if isinstance(sticky_raw, bool):
+        prefix_sticky = "weak" if sticky_raw else "off"
+    elif isinstance(sticky_raw, str) and sticky_raw in PREFIX_STICKY_MODES:
+        prefix_sticky = sticky_raw
+    else:
+        raise ValueError(
+            f"Provider '{name}': scheduling.prefix_sticky must be one of {PREFIX_STICKY_MODES} "
+            f"(got {sticky_raw!r})"
+        )
+
+    spread = raw.get("spread_new_requests", True)
+    if not isinstance(spread, bool):
+        raise ValueError(f"Provider '{name}': scheduling.spread_new_requests must be a boolean")
+
+    max_entries_raw = raw.get("prefix_cache_max_entries", 512)
+    if isinstance(max_entries_raw, bool) or not isinstance(max_entries_raw, int) or max_entries_raw < 1:
+        raise ValueError(f"Provider '{name}': scheduling.prefix_cache_max_entries must be a positive integer")
+
+    reserve = _parse_positive_float(
+        f"Provider '{name}': scheduling.five_hour_reserve_percent",
+        raw.get("five_hour_reserve_percent"),
+        5.0,
+        allow_zero=True,
+    )
+    pace_start = _parse_positive_float(
+        f"Provider '{name}': scheduling.five_hour_pace_start_used",
+        raw.get("five_hour_pace_start_used"),
+        20.0,
+        allow_zero=True,
+    )
+    if reserve > 100.0 or pace_start > 100.0:
+        raise ValueError(f"Provider '{name}': scheduling percent thresholds must be <= 100")
+
+    return SchedulingConfig(
+        enabled=enabled,
+        poll_interval_seconds=_parse_positive_float(
+            f"Provider '{name}': scheduling.poll_interval_seconds",
+            raw.get("poll_interval_seconds"),
+            60.0,
+        ),
+        prefix_sticky=prefix_sticky,
+        prefix_cache_ttl_seconds=_parse_positive_float(
+            f"Provider '{name}': scheduling.prefix_cache_ttl_seconds",
+            raw.get("prefix_cache_ttl_seconds"),
+            DEFAULT_PREFIX_CACHE_TTL_SECONDS,
+        ),
+        prefix_cache_max_entries=max_entries_raw,
+        weak_sticky_switch_delay_seconds=_parse_positive_float(
+            f"Provider '{name}': scheduling.weak_sticky_switch_delay_seconds",
+            raw.get("weak_sticky_switch_delay_seconds"),
+            5.0,
+            allow_zero=True,
+        ),
+        spread_new_requests=spread,
+        five_hour_reserve_percent=reserve,
+        five_hour_pace_start_used=pace_start,
+        max_delay_seconds=_parse_positive_float(
+            f"Provider '{name}': scheduling.max_delay_seconds",
+            raw.get("max_delay_seconds"),
+            30.0,
+            allow_zero=True,
+        ),
+        cooldown_429_seconds=_parse_positive_float(
+            f"Provider '{name}': scheduling.cooldown_429_seconds",
+            raw.get("cooldown_429_seconds"),
+            60.0,
+            allow_zero=True,
+        ),
+    )
+
+
 def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
     """Parse a provider's key list.
 
     Current schema: ``api_keys`` — a list whose entries are either a plain
     key string or a mapping ``{key: ..., note: ..., organization: ...,
-    project: ...}`` (``note`` free-form; ``organization``/``project`` are the
-    GLM team IDs used by the usage check). The legacy schema
-    (``api_key`` plus optional ``fallback_keys``) is still accepted.
+    project: ..., unlimited_weekly: ..., five_hour_weight: ...}``. The legacy
+    schema (``api_key`` plus optional ``fallback_keys``) is still accepted.
     """
     raw = prov.get("api_keys")
     if raw is None:
@@ -164,11 +304,24 @@ def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
                     f"Provider '{name}': api_keys entry '{item['key'][:4]}***' sets "
                     f"only one of 'organization'/'project' — set both or neither"
                 )
+            unlimited_raw = item.get("unlimited_weekly")
+            if unlimited_raw is not None and not isinstance(unlimited_raw, bool):
+                raise ValueError(
+                    f"Provider '{name}': api_keys entry '{item['key'][:4]}***' "
+                    f"'unlimited_weekly' must be a boolean"
+                )
+            weight = _parse_positive_float(
+                f"Provider '{name}': api_keys entry '{item['key'][:4]}***' five_hour_weight",
+                item.get("five_hour_weight"),
+                1.0,
+            )
             keys.append(ApiKey(
                 key=item["key"],
                 note=str(item.get("note") or ""),
                 organization=organization,
                 project=project,
+                unlimited_weekly=unlimited_raw,
+                five_hour_weight=weight,
             ))
         else:
             raise ValueError(
@@ -181,15 +334,57 @@ def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
 def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) -> list[RouteConfig]:
     routes: list[RouteConfig] = []
     for r in raw_routes:
+        raw_targets = r.get("targets")
+        if raw_targets is not None:
+            if not isinstance(raw_targets, list) or not raw_targets:
+                raise ValueError(f"Route '{r['pattern']}': 'targets' must be a non-empty list")
+            targets: list[RouteTarget] = []
+            for item in raw_targets:
+                if not isinstance(item, dict) or not isinstance(item.get("provider"), str):
+                    raise ValueError(
+                        f"Route '{r['pattern']}': each target must be a mapping with 'provider'"
+                    )
+                tp = item["provider"]
+                if tp not in providers:
+                    raise ValueError(f"Route '{r['pattern']}' target references unknown provider '{tp}'")
+                tm = item.get("model")
+                if tm is None and not providers[tp].available_models:
+                    raise ValueError(
+                        f"Route '{r['pattern']}' target '{tp}' omits 'model' and has no 'available_models'"
+                    )
+                tw = _parse_positive_float(
+                    f"Route '{r['pattern']}' target '{tp}' weight",
+                    item.get("weight"),
+                    1.0,
+                )
+                targets.append(RouteTarget(provider_name=tp, model=tm, weight=tw))
+
+            sched = _parse_scheduling(f"route:{r['pattern']}", r.get("scheduling"))
+            if sched is None:
+                sched = SchedulingConfig(enabled=True)
+            routes.append(RouteConfig(
+                pattern=re.compile(r["pattern"]),
+                provider_name=targets[0].provider_name,
+                model=targets[0].model,
+                key_index=0,
+                preserve_model=False,
+                targets=targets,
+                scheduling=sched,
+            ))
+            continue
+
         prov_name = r["provider"]
         if prov_name not in providers:
             raise ValueError(f"Route references unknown provider '{prov_name}'")
         model = r.get("model")
-        if model is None and not providers[prov_name].available_models:
+        preserve_model = r.get("preserve_model", False)
+        if not isinstance(preserve_model, bool):
+            raise ValueError(f"Route '{r['pattern']}': 'preserve_model' must be a boolean")
+        if model is None and not preserve_model and not providers[prov_name].available_models:
             raise ValueError(
                 f"Route '{r['pattern']}' omits 'model' but provider '{prov_name}' "
                 f"has no 'available_models' to fall back to. "
-                f"Add 'available_models' to provider '{prov_name}' or set an explicit 'model' on the route."
+                f"Add 'available_models' to provider '{prov_name}', set 'preserve_model: true', or set an explicit 'model' on the route."
             )
         n_keys = len(providers[prov_name].api_keys)
         active_raw = r.get("active_key", 1)
@@ -207,6 +402,7 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
             provider_name=prov_name,
             model=model,
             key_index=active_raw - 1,
+            preserve_model=preserve_model,
         ))
     return routes
 
@@ -261,6 +457,7 @@ def load_config(path: str | None = None) -> GatewayConfig:
             api_keys=_parse_api_keys(name, prov),
             available_models=[str(m) for m in available],
             wire=wire,
+            scheduling=_parse_scheduling(name, prov.get("scheduling")),
         )
 
     cfg.routes = _parse_routes(raw.get("routes", []), cfg.providers)
@@ -288,9 +485,25 @@ def load_config(path: str | None = None) -> GatewayConfig:
 def _serialize_routes(routes: list[RouteConfig]) -> list[dict]:
     result: list[dict] = []
     for route in routes:
-        r: dict = {"pattern": route.pattern.pattern, "provider": route.provider_name}
+        if route.targets:
+            t_list = []
+            for t in route.targets:
+                td: dict = {"provider": t.provider_name}
+                if t.model:
+                    td["model"] = t.model
+                if t.weight != 1.0:
+                    td["weight"] = t.weight
+                t_list.append(td)
+            r: dict = {"pattern": route.pattern.pattern, "targets": t_list}
+            if route.scheduling is not None:
+                r["scheduling"] = _serialize_scheduling(route.scheduling)
+            result.append(r)
+            continue
+        r = {"pattern": route.pattern.pattern, "provider": route.provider_name}
         if route.model:
             r["model"] = route.model
+        if route.preserve_model:
+            r["preserve_model"] = True
         if route.key_index:
             r["active_key"] = route.key_index + 1
         result.append(r)
@@ -303,8 +516,15 @@ def _format_hhmm(minutes: int) -> str:
 
 def _serialize_key(k: ApiKey) -> dict | str:
     """Key entry → YAML value: a plain string, or a mapping that keeps the
-    note and the team organization/project fields."""
-    if not (k.note or k.organization or k.project):
+    note, team organization/project, and scheduling quota hints."""
+    has_meta = (
+        k.note
+        or k.organization
+        or k.project
+        or k.unlimited_weekly is not None
+        or k.five_hour_weight != 1.0
+    )
+    if not has_meta:
         return k.key
     data: dict = {"key": k.key}
     if k.note:
@@ -313,7 +533,27 @@ def _serialize_key(k: ApiKey) -> dict | str:
         data["organization"] = k.organization
     if k.project:
         data["project"] = k.project
+    if k.unlimited_weekly is not None:
+        data["unlimited_weekly"] = k.unlimited_weekly
+    if k.five_hour_weight != 1.0:
+        data["five_hour_weight"] = k.five_hour_weight
     return data
+
+
+def _serialize_scheduling(s: SchedulingConfig) -> dict:
+    return {
+        "enabled": s.enabled,
+        "poll_interval_seconds": s.poll_interval_seconds,
+        "prefix_sticky": s.prefix_sticky,
+        "prefix_cache_ttl_seconds": s.prefix_cache_ttl_seconds,
+        "prefix_cache_max_entries": s.prefix_cache_max_entries,
+        "weak_sticky_switch_delay_seconds": s.weak_sticky_switch_delay_seconds,
+        "spread_new_requests": s.spread_new_requests,
+        "five_hour_reserve_percent": s.five_hour_reserve_percent,
+        "five_hour_pace_start_used": s.five_hour_pace_start_used,
+        "max_delay_seconds": s.max_delay_seconds,
+        "cooldown_429_seconds": s.cooldown_429_seconds,
+    }
 
 
 def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
@@ -347,6 +587,8 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
             entry["available_models"] = list(prov.available_models)
         if prov.wire != "anthropic":
             entry["wire"] = prov.wire
+        if prov.scheduling is not None:
+            entry["scheduling"] = _serialize_scheduling(prov.scheduling)
         data["providers"][name] = entry
 
     if cfg.schedule:

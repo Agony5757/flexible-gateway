@@ -17,12 +17,16 @@ except ImportError:  # pragma: no cover - curses is unavailable on some platform
     curses = None  # type: ignore[assignment]
 
 from flexgate.config import (
+    ApiKey,
     GatewayConfig,
+    PREFIX_STICKY_MODES,
     ProviderConfig,
     RouteConfig,
+    SchedulingConfig,
     CURRENT_CONFIG_VERSION,
     DEFAULT_CONFIG_TEMPLATE,
     TIER_PATTERNS,
+    _serialize_scheduling,
     get_default_config_path,
     ensure_home_dir,
     load_config,
@@ -129,11 +133,24 @@ def _print_active_routes(config: GatewayConfig) -> None:
 
 
 def _route_json(r: RouteConfig) -> dict:
+    if r.targets:
+        out: dict = {
+            "pattern": r.pattern.pattern,
+            "tier": PATTERN_TIERS.get(r.pattern.pattern),
+            "targets": [
+                {"provider": t.provider_name, "model": t.model, "weight": t.weight}
+                for t in r.targets
+            ],
+        }
+        if r.scheduling is not None:
+            out["scheduling"] = _serialize_scheduling(r.scheduling)
+        return out
     return {
         "pattern": r.pattern.pattern,
         "tier": PATTERN_TIERS.get(r.pattern.pattern),
         "provider": r.provider_name,
         "model": r.model,
+        "preserve_model": r.preserve_model,
         "active_key": r.key_index + 1,
     }
 
@@ -144,7 +161,7 @@ def _routes_json(config: GatewayConfig, *, active: bool = True) -> list[dict]:
 
 
 def _provider_json(name: str, prov: ProviderConfig) -> dict:
-    return {
+    out: dict = {
         "name": name,
         "base_url": prov.base_url,
         "keys": [
@@ -154,11 +171,16 @@ def _provider_json(name: str, prov: ProviderConfig) -> dict:
                 "note": k.note or None,
                 "organization": k.organization or None,
                 "project": k.project or None,
+                "unlimited_weekly": k.unlimited_weekly,
+                "five_hour_weight": k.five_hour_weight,
             }
             for i, k in enumerate(prov.api_keys)
         ],
         "models": list(prov.available_models),
     }
+    if prov.scheduling is not None:
+        out["scheduling"] = _serialize_scheduling(prov.scheduling)
+    return out
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -360,6 +382,8 @@ def _print_usage_summary(
                 for label, wq in (("5h", five), ("weekly", weekly)):
                     if wq is None:
                         line += f"   {label} —"
+                    elif getattr(wq, "unlimited", False):
+                        line += f"   {label} {_green('unlimited')}"
                     else:
                         line += f"   {label} {word} {_pct_col(wq, quota_view)} · {_dur_col(wq, time_format, now)}"
                 print(line)
@@ -469,11 +493,20 @@ def _print_route_table(routes: list[RouteConfig], indent: int = 2) -> None:
             tier_col = _yellow(t) + " " * (tier_w - len(t))
         else:
             tier_col = " " * tier_w
-        target = r.provider_name
-        if r.model:
-            target += f" / {r.model}"
-        if r.key_index:
-            target += f" (key #{r.key_index + 1})"
+        if r.targets:
+            members = ", ".join(
+                f"{t.provider_name}/{t.model}" if t.model else t.provider_name
+                for t in r.targets
+            )
+            target = f"pool[{members}]"
+        else:
+            target = r.provider_name
+            if r.model:
+                target += f" / {r.model}"
+            elif r.preserve_model:
+                target += " / (preserve)"
+            if r.key_index:
+                target += f" (key #{r.key_index + 1})"
         print(f"{prefix}{tier_col}{r.pattern.pattern.ljust(pat_w)}  {_dim('→')} {_cyan(target)}")
 
 
@@ -579,10 +612,17 @@ def cmd_config_show(args: argparse.Namespace) -> None:
 
     print("\n" + _bold("Providers"))
     for name, prov in config.providers.items():
-        print(f"  {_bold(_cyan(name.ljust(16)))} {_dim(prov.base_url)}")
+        sched_tag = f"  {_cyan('[' + _scheduling_summary(prov) + ']')}" if prov.scheduling and prov.scheduling.enabled else ""
+        print(f"  {_bold(_cyan(name.ljust(16)))} {_dim(prov.base_url)}{sched_tag}")
         for i, k in enumerate(prov.api_keys):
             note = f"  {_green('[' + k.note + ']')}" if k.note else ""
-            print(f"  {'':16s} {_dim(f'key #{i + 1}:')} {_yellow(_mask_key(k.key))}{note}")
+            meta = []
+            if k.unlimited_weekly is True:
+                meta.append("weekly=unlimited")
+            if k.five_hour_weight != 1.0:
+                meta.append(f"5h_w={k.five_hour_weight:g}")
+            meta_str = f"  {_dim('(' + ', '.join(meta) + ')')}" if meta else ""
+            print(f"  {'':16s} {_dim(f'key #{i + 1}:')} {_yellow(_mask_key(k.key))}{note}{meta_str}")
 
     print("\n" + _bold("Routes") + _dim(" (default)"))
     _print_route_table(config.routes)
@@ -1022,11 +1062,296 @@ def _route_label(config: GatewayConfig, route: RouteConfig) -> str:
 
 def _edit_keys(stdscr, config: GatewayConfig) -> bool:
     """Pick a route, then its active key. Returns True if a change was applied."""
-    options = [(_route_label(config, route), route) for route in config.routes]
-    route = _menu_select(stdscr, ["API keys  —  choose a route:", ""], options)
+    single_routes = [route for route in config.routes if not route.targets]
+    options = [(_route_label(config, route), route) for route in single_routes]
+    route = _menu_select(stdscr, ["API keys  —  choose a route (pool routes use unified scheduling):", ""], options)
     if route is _CANCEL:
         return False
     return _edit_route_key(stdscr, config, route)
+
+
+def _sched_summary_obj(s: SchedulingConfig | None) -> str:
+    if s is None or not s.enabled:
+        return "OFF"
+    ttl_h = s.prefix_cache_ttl_seconds / 3600.0
+    ttl_str = f"{ttl_h / 24.0:g}d" if ttl_h >= 24 else (f"{ttl_h:g}h" if ttl_h >= 1 else f"{s.prefix_cache_ttl_seconds:g}s")
+    return f"ON · sticky={s.prefix_sticky} ({ttl_str}) · max_delay={s.max_delay_seconds:g}s"
+
+
+def _scheduling_summary(prov: ProviderConfig) -> str:
+    return _sched_summary_obj(prov.scheduling)
+
+
+def _apply_scheduling_field(sched: SchedulingConfig, field_name: str, raw: str) -> tuple[bool, str]:
+    """Validate and apply one numeric/enum scheduling parameter. Returns (changed, message)."""
+    text = raw.strip()
+    if field_name == "prefix_sticky":
+        low = text.lower()
+        if low not in PREFIX_STICKY_MODES:
+            return False, f"must be one of {', '.join(PREFIX_STICKY_MODES)}"
+        changed = sched.prefix_sticky != low
+        sched.prefix_sticky = low
+        return changed, f"prefix_sticky = {low}"
+
+    if field_name == "prefix_cache_max_entries":
+        try:
+            val = int(text)
+        except ValueError:
+            return False, "must be a positive integer"
+        if val < 1:
+            return False, "must be >= 1"
+        changed = sched.prefix_cache_max_entries != val
+        sched.prefix_cache_max_entries = val
+        return changed, f"prefix_cache_max_entries = {val}"
+
+    try:
+        val_f = float(text)
+    except ValueError:
+        return False, "must be a number"
+
+    allow_zero = field_name in (
+        "weak_sticky_switch_delay_seconds",
+        "five_hour_reserve_percent",
+        "five_hour_pace_start_used",
+        "max_delay_seconds",
+        "cooldown_429_seconds",
+    )
+    if (allow_zero and val_f < 0) or (not allow_zero and val_f <= 0):
+        return False, "must be >= 0" if allow_zero else "must be > 0"
+    if field_name in ("five_hour_reserve_percent", "five_hour_pace_start_used") and val_f > 100:
+        return False, "must be <= 100"
+
+    old = getattr(sched, field_name)
+    setattr(sched, field_name, val_f)
+    return old != val_f, f"{field_name} = {val_f:g}"
+
+
+def _apply_key_profile_field(entry: ApiKey, field_name: str, raw: str) -> tuple[bool, str]:
+    """Validate and apply one per-key quota metadata field. Returns (changed, message)."""
+    text = raw.strip().lower()
+    if field_name == "unlimited_weekly":
+        mapping: dict[str, bool | None] = {"auto": None, "true": True, "false": False}
+        if text not in mapping:
+            return False, "must be auto, true, or false"
+        new_val = mapping[text]
+        changed = entry.unlimited_weekly is not new_val
+        entry.unlimited_weekly = new_val
+        return changed, f"unlimited_weekly = {text}"
+    if field_name == "five_hour_weight":
+        try:
+            val = float(text)
+        except ValueError:
+            return False, "must be a positive number"
+        if val <= 0:
+            return False, "must be > 0"
+        changed = entry.five_hour_weight != val
+        entry.five_hour_weight = val
+        return changed, f"five_hour_weight = {val:g}"
+    return False, f"unknown field {field_name}"
+
+
+def _edit_key_profiles(stdscr, prov: ProviderConfig) -> bool:
+    """Edit unlimited_weekly and five_hour_weight for each key of one provider."""
+    changed_any = False
+    idx = 0
+    while True:
+        options = []
+        for i, entry in enumerate(prov.api_keys):
+            uw = "auto" if entry.unlimited_weekly is None else ("true" if entry.unlimited_weekly else "false")
+            note = f" [{entry.note}]" if entry.note else ""
+            label = f"#{i + 1} {_mask_key(entry.key)}{note:16s}  weekly_unlimited={uw:5s}  5h_weight={entry.five_hour_weight:g}"
+            options.append((label, i))
+        sel = _menu_select(
+            stdscr,
+            [f"Key profiles — {prov.name}", "Select a key to edit its quota hints:", ""],
+            options,
+            index=idx,
+        )
+        if sel is _CANCEL:
+            return changed_any
+        idx = sel
+        entry = prov.api_keys[idx]
+        note = f" [{entry.note}]" if entry.note else ""
+        sub_idx = 0
+        while True:
+            uw_str = "auto" if entry.unlimited_weekly is None else ("true" if entry.unlimited_weekly else "false")
+            sub_opts = [
+                (f"unlimited_weekly    {uw_str}  (cycle auto / true / false)", "unlimited_weekly"),
+                (f"five_hour_weight    {entry.five_hour_weight:g}  (relative 5h capacity, e.g. 0.25 for small bucket)", "five_hour_weight"),
+            ]
+            field = _menu_select(
+                stdscr,
+                [f"Key #{idx + 1} {_mask_key(entry.key)}{note} — {prov.name}", ""],
+                sub_opts,
+                index=sub_idx,
+            )
+            if field is _CANCEL:
+                break
+            if field == "unlimited_weekly":
+                sub_idx = 0
+                cycle = {None: "true", True: "false", False: "auto"}
+                ok_chg, _ = _apply_key_profile_field(entry, "unlimited_weekly", cycle[entry.unlimited_weekly])
+                changed_any = changed_any or ok_chg
+            elif field == "five_hour_weight":
+                sub_idx = 1
+                raw = _text_input(stdscr, f"five_hour_weight (current {entry.five_hour_weight:g}): ")
+                if raw:
+                    ok_chg, _ = _apply_key_profile_field(entry, "five_hour_weight", raw)
+                    changed_any = changed_any or ok_chg
+
+
+def _edit_scheduling_config(stdscr, title: str, sched: SchedulingConfig, *, prov: ProviderConfig | None = None, route: RouteConfig | None = None) -> bool:
+    """Interactive parameter editor for a provider or pool route SchedulingConfig."""
+    changed_any = False
+    idx = 0
+    note_line = ""
+
+    while True:
+        fields = [
+            ("enabled", f"{'enabled':34s} {'ON' if sched.enabled else 'OFF'}  (toggle)"),
+            ("prefix_sticky", f"{'prefix_sticky':34s} {sched.prefix_sticky}  (cycle off / weak / strict)"),
+            ("prefix_cache_ttl_seconds", f"{'prefix_cache_ttl_seconds':34s} {sched.prefix_cache_ttl_seconds:g}s  (max 3d = 259200)"),
+            ("prefix_cache_max_entries", f"{'prefix_cache_max_entries':34s} {sched.prefix_cache_max_entries}"),
+            ("weak_sticky_switch_delay_seconds", f"{'weak_sticky_switch_delay_seconds':34s} {sched.weak_sticky_switch_delay_seconds:g}s"),
+            ("spread_new_requests", f"{'spread_new_requests':34s} {'ON' if sched.spread_new_requests else 'OFF'}  (toggle)"),
+            ("poll_interval_seconds", f"{'poll_interval_seconds':34s} {sched.poll_interval_seconds:g}s"),
+            ("five_hour_reserve_percent", f"{'five_hour_reserve_percent':34s} {sched.five_hour_reserve_percent:g}%"),
+            ("five_hour_pace_start_used", f"{'five_hour_pace_start_used':34s} {sched.five_hour_pace_start_used:g}%"),
+            ("max_delay_seconds", f"{'max_delay_seconds':34s} {sched.max_delay_seconds:g}s"),
+            ("cooldown_429_seconds", f"{'cooldown_429_seconds':34s} {sched.cooldown_429_seconds:g}s"),
+        ]
+        if prov is not None:
+            fields.append(("key_profiles", f"{'key profiles…':34s} configure per-key unlimited_weekly & 5h_weight"))
+        if route is not None and route.targets:
+            fields.append(("target_weights", f"{'target weights…':34s} configure weight per pool member"))
+
+        header = [f"Scheduling — {title} ({_sched_summary_obj(sched)})"]
+        if note_line:
+            header.append(note_line)
+        header.append("")
+        sel = _menu_select(stdscr, header, [(label, key) for key, label in fields], index=idx)
+        if sel is _CANCEL:
+            return changed_any
+        idx = [k for k, _ in fields].index(sel)
+        note_line = ""
+
+        if sel == "enabled":
+            sched.enabled = not sched.enabled
+            changed_any = True
+        elif sel == "spread_new_requests":
+            sched.spread_new_requests = not sched.spread_new_requests
+            changed_any = True
+        elif sel == "prefix_sticky":
+            cur_i = PREFIX_STICKY_MODES.index(sched.prefix_sticky)
+            sched.prefix_sticky = PREFIX_STICKY_MODES[(cur_i + 1) % len(PREFIX_STICKY_MODES)]
+            changed_any = True
+        elif sel == "key_profiles" and prov is not None:
+            if _edit_key_profiles(stdscr, prov):
+                changed_any = True
+        elif sel == "target_weights" and route is not None:
+            t_idx = 0
+            while True:
+                t_opts = [
+                    (f"{t.provider_name:14s} / {(t.model or '(default)'):18s}  weight={t.weight:g}", i)
+                    for i, t in enumerate(route.targets)
+                ]
+                t_sel = _menu_select(stdscr, [f"Pool target weights — {route.pattern.pattern}", ""], t_opts, index=t_idx)
+                if t_sel is _CANCEL:
+                    break
+                t_idx = t_sel
+                t = route.targets[t_idx]
+                raw = _text_input(stdscr, f"weight for {t.provider_name}/{t.model} (current {t.weight:g}): ")
+                if raw:
+                    try:
+                        w = float(raw.strip())
+                        if w > 0 and w != t.weight:
+                            t.weight = w
+                            changed_any = True
+                    except ValueError:
+                        pass
+        else:
+            cur_val = getattr(sched, sel)
+            raw = _text_input(stdscr, f"{sel} (current {cur_val:g}): ")
+            if raw is not None:
+                ok_chg, msg = _apply_scheduling_field(sched, sel, raw)
+                if ok_chg:
+                    changed_any = True
+                    note_line = f"Updated: {msg}"
+                else:
+                    note_line = f"Invalid value for {sel}: {msg}"
+
+
+def _edit_provider_scheduling(stdscr, prov: ProviderConfig) -> bool:
+    if prov.scheduling is None:
+        prov.scheduling = SchedulingConfig(enabled=False)
+    return _edit_scheduling_config(stdscr, prov.name, prov.scheduling, prov=prov)
+
+
+def _edit_scheduling(stdscr, config: GatewayConfig) -> bool:
+    """Pick a provider or virtual pool route to configure scheduling & pacing."""
+    changed_any = False
+    idx = 0
+    pool_routes = [r for r in config.routes if r.targets]
+    names = list(config.providers)
+    while True:
+        options = []
+        for r in pool_routes:
+            label = f"pool:{r.pattern.pattern}"
+            options.append((f"{label:22s} {_sched_summary_obj(r.scheduling)}", ("pool", r)))
+        for name in names:
+            options.append((f"{name:22s} {_scheduling_summary(config.providers[name])}", ("prov", name)))
+        sel = _menu_select(
+            stdscr,
+            ["Scheduling & 5h Pacing — choose a pool or provider:", ""],
+            options,
+            index=idx,
+        )
+        if sel is _CANCEL:
+            return changed_any
+        idx = [val for _, val in options].index(sel)
+        kind, target = sel
+        if kind == "pool":
+            if target.scheduling is None:
+                target.scheduling = SchedulingConfig(enabled=True)
+            if _edit_scheduling_config(stdscr, f"pool {target.pattern.pattern}", target.scheduling, route=target):
+                changed_any = True
+        else:
+            if _edit_provider_scheduling(stdscr, config.providers[target]):
+                changed_any = True
+
+
+def _edit_routes_passthrough(stdscr, config: GatewayConfig) -> bool:
+    """Toggle preserve_model on default single-provider routes."""
+    changed_any = False
+    idx = 0
+    while True:
+        options = []
+        for i, r in enumerate(config.routes):
+            if r.targets:
+                continue
+            mode = (
+                f"override={r.model}"
+                if r.model
+                else ("preserve=ON" if r.preserve_model else "preserve=OFF (provider default)")
+            )
+            options.append((f"{r.pattern.pattern:18s} → {r.provider_name:14s}  {mode}", i))
+        sel = _menu_select(
+            stdscr,
+            ["Routes — Enter to toggle preserve_model (when route omits explicit model):", ""],
+            options,
+            index=idx,
+        )
+        if sel is _CANCEL:
+            return changed_any
+        idx = [val for _, val in options].index(sel)
+        route = config.routes[sel]
+        if route.model:
+            route.model = None
+            route.preserve_model = True
+            changed_any = True
+        else:
+            route.preserve_model = not route.preserve_model
+            changed_any = True
 
 
 def _edit_loop(stdscr, config: GatewayConfig, config_path: str):
@@ -1039,7 +1364,7 @@ def _edit_loop(stdscr, config: GatewayConfig, config_path: str):
 
     tiers = list(TIER_PATTERNS)
     provider_names = list(config.providers)
-    rows = tiers + ["fallback", "api keys"]
+    rows = tiers + ["fallback", "api keys", "scheduling", "routes"]
     index = 0
     dirty = False
     saved_any = False
@@ -1055,10 +1380,15 @@ def _edit_loop(stdscr, config: GatewayConfig, config_path: str):
         labels = []
         for tier in tiers:
             prov, model = _route_current(config, TIER_PATTERNS[tier])
-            labels.append(f"{tier:8s}  {_format_target(prov, model)}")
+            labels.append(f"{tier:10s}  {_format_target(prov, model)}")
         prov, model = _route_current(config, ".*")
-        labels.append(f"{'fallback':8s}  {_format_target(prov, model)}")
-        labels.append("api keys  select the active key per route")
+        labels.append(f"{'fallback':10s}  {_format_target(prov, model)}")
+        labels.append("api keys    select the active key per route")
+        enabled_sched = [f"pool:{r.pattern.pattern}" for r in config.routes if r.targets and (r.scheduling is None or r.scheduling.enabled)]
+        enabled_sched.extend(n for n, p in config.providers.items() if p.scheduling and p.scheduling.enabled)
+        sched_hint = ", ".join(enabled_sched) if enabled_sched else "none enabled"
+        labels.append(f"scheduling  load balancing, prefix sticky & 5h pacing ({sched_hint})")
+        labels.append("routes      toggle preserve_model passthrough per route")
         footer = [
             "",
             "● unsaved changes" if dirty else "○ no unsaved changes",
@@ -1089,10 +1419,22 @@ def _edit_loop(stdscr, config: GatewayConfig, config_path: str):
                     status = f"Set fallback → {_format_target(prov, model)}"
                 else:
                     status = ""
-            else:
+            elif row == "api keys":
                 if _edit_keys(stdscr, config):
                     dirty = True
                     status = "Updated active key"
+                else:
+                    status = ""
+            elif row == "scheduling":
+                if _edit_scheduling(stdscr, config):
+                    dirty = True
+                    status = "Updated scheduling settings"
+                else:
+                    status = ""
+            else:
+                if _edit_routes_passthrough(stdscr, config):
+                    dirty = True
+                    status = "Updated route preserve_model"
                 else:
                     status = ""
         elif key == ord("s"):

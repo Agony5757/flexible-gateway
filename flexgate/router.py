@@ -76,7 +76,7 @@ def resolve(config: GatewayConfig, model: str) -> tuple[ProviderConfig, str | No
             route = _match_route(entry.routes, normalized)
             if route:
                 provider = config.providers[route.provider_name]
-                model_override = _resolve_model(provider, route.model)
+                model_override = _resolve_model(provider, route, model)
                 label = entry.name or f"{entry.start_minutes//60:02d}:{entry.start_minutes%60:02d}-{entry.end_minutes//60:02d}:{entry.end_minutes%60:02d}"
                 logger.debug("schedule [%s] matched for model %s", label, model)
                 return provider, model_override, label, route
@@ -84,16 +84,42 @@ def resolve(config: GatewayConfig, model: str) -> tuple[ProviderConfig, str | No
     route = _match_route(config.routes, normalized)
     if route:
         provider = config.providers[route.provider_name]
-        model_override = _resolve_model(provider, route.model)
+        model_override = _resolve_model(provider, route, model)
         return provider, model_override, "default", route
 
     raise NoRouteMatchError(model)
 
 
-def _resolve_model(provider: ProviderConfig, model_override: str | None) -> str:
-    """Ensure a concrete model: fall back to the provider's first available model."""
-    if model_override:
-        return model_override
+def resolve_pool_targets(
+    config: GatewayConfig, route: RouteConfig
+) -> list[tuple[ProviderConfig, str, float]]:
+    """Expand a multi-target pool route into concrete ``(provider, model, weight)`` tuples."""
+    targets: list[tuple[ProviderConfig, str, float]] = []
+    for t in route.targets:
+        provider = config.providers[t.provider_name]
+        model = t.model or provider.default_model
+        if not model:
+            raise ValueError(
+                f"Pool target '{t.provider_name}' has no model and no available_models"
+            )
+        targets.append((provider, model, t.weight))
+    return targets
+
+
+def _resolve_model(provider: ProviderConfig, route: RouteConfig, incoming_model: str = "") -> str:
+    """Resolve the upstream model name.
+
+    Explicit `route.model` always wins. When omitted, preserve the incoming
+    model if `route.preserve_model` is set or the model is already listed in
+    `provider.available_models`; otherwise fall back to the provider's first
+    available model (for Claude tier aliases like `claude-sonnet-4-6`).
+    """
+    if route.model:
+        return route.model
+    if route.preserve_model and incoming_model:
+        return incoming_model
+    if incoming_model and incoming_model in provider.available_models:
+        return incoming_model
     if provider.available_models:
         return provider.available_models[0]
     raise ValueError(

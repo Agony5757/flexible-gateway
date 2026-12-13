@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-CURRENT_CONFIG_VERSION = 5
+CURRENT_CONFIG_VERSION = 7
 
 # ── per-step migration rules ──────────────────────────────────────
 # Each rule takes the raw config dict at version N and returns it upgraded
@@ -92,6 +92,27 @@ def _migrate_4_to_5(data: dict) -> dict:
     return data
 
 
+def _migrate_5_to_6(data: dict) -> dict:
+    """Add optional route `preserve_model`, provider `scheduling`, and key quota metadata.
+
+    Existing configs remain fully valid without rewriting: routes keep their
+    previous model-override behavior, providers default to scheduling disabled,
+    and keys default to `five_hour_weight: 1.0`.
+    """
+    return data
+
+
+def _migrate_6_to_7(data: dict) -> dict:
+    """Add optional multi-target pool routes (`targets` + route-level `scheduling`).
+
+    Routes may now declare a `targets` list of `{provider, model, weight}`
+    entries (e.g. a virtual model pool such as `pro-model` serving multiple
+    providers/models under one unified quota-aware scheduler). Existing
+    single-provider routes require no rewrite.
+    """
+    return data
+
+
 # version N → rule upgrading N to N+1
 MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     0: _migrate_0_to_1,
@@ -99,6 +120,8 @@ MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     2: _migrate_2_to_3,
     3: _migrate_3_to_4,
     4: _migrate_4_to_5,
+    5: _migrate_5_to_6,
+    6: _migrate_6_to_7,
 }
 
 

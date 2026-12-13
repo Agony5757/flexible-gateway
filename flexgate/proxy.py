@@ -1,17 +1,83 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
-from flexgate.config import ProviderConfig, RouteConfig
+from flexgate.config import ProviderConfig, RouteConfig, SchedulingConfig
+from flexgate.scheduler import (
+    PoolCandidate,
+    QuotaScheduler,
+    StreamUsageSniffer,
+    UsageObservation,
+    extract_json_usage,
+)
 
 logger = logging.getLogger("flexgate.proxy")
 
-MULTIMODAL_MODELS = {"MiniMax-M3", "glm-4.6v"}
+MULTIMODAL_MODELS = {"MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4", "k3.1-pro", "deepseek-flash", "glm-5.4", "glm-4.6v"}
 _IMAGE_NOT_SUPPORTED_NOTE = "[flexgate] image message is not handled because multimodal is not supported by the current model"
+
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+_EFFORT_RANK: dict[str, int] = {lvl: i for i, lvl in enumerate(EFFORT_LEVELS)}
+
+# Actual thinking effort tiers supported by each upstream model (casefolded).
+# Requests carrying any of the 5 standard levels (low/medium/high/xhigh/max)
+# are mapped to the nearest supported tier (ties round upward so users don't
+# get unexpectedly downgraded).
+MODEL_SUPPORTED_EFFORTS: dict[str, tuple[str, ...]] = {
+    "k3.1-pro": ("low", "high", "max"),
+    "k3.1-pro-highspeed": ("low", "high", "max"),
+    "k3": ("low", "high", "max"),
+    "k3-256k": ("low", "high", "max"),
+    "kimi-for-coding": ("low", "high", "max"),
+    "glm-5.4": ("low", "high", "max"),
+    "glm-5.3": ("low", "high", "max"),
+    "glm-5.3-flash": ("low", "high", "max"),
+    "deepseek-flash": ("low", "high", "max"),
+    "minimax-m4": ("low", "medium", "high", "xhigh", "max"),
+    "minimax-m3.1-flash": ("low", "medium", "high", "xhigh", "max"),
+}
+
+
+def map_effort_for_model(model: str, effort: str) -> str:
+    """Map a 5-level thinking effort onto the tiers supported by ``model``."""
+    norm = effort.strip().lower()
+    if norm == "minimal":
+        norm = "low"
+    supported = MODEL_SUPPORTED_EFFORTS.get(model.casefold())
+    if not supported or norm in supported:
+        return norm
+    rank = _EFFORT_RANK.get(norm)
+    if rank is None:
+        return effort
+    # Choose nearest supported tier; on a tie (e.g. medium between low & high,
+    # xhigh between high & max), pick the higher tier.
+    return min(supported, key=lambda s: (abs(_EFFORT_RANK[s] - rank), -_EFFORT_RANK[s]))
+
+
+def _normalize_effort_for_model(body_json: dict, model: str, wire: str = "anthropic") -> None:
+    """Rewrite effort in-place to match what ``model`` actually supports."""
+    if wire == "responses":
+        reasoning = body_json.get("reasoning")
+        if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+            orig = reasoning["effort"]
+            mapped = map_effort_for_model(model, orig)
+            if mapped != orig:
+                reasoning["effort"] = mapped
+                logger.info("Mapped reasoning.effort %s -> %s for model %s", orig, mapped, model)
+        return
+
+    output_cfg = body_json.get("output_config")
+    if isinstance(output_cfg, dict) and isinstance(output_cfg.get("effort"), str):
+        orig = output_cfg["effort"]
+        mapped = map_effort_for_model(model, orig)
+        if mapped != orig:
+            output_cfg["effort"] = mapped
+            logger.info("Mapped output_config.effort %s -> %s for model %s", orig, mapped, model)
 
 # Upstream statuses that mean "this key can't serve the request right now"
 # (dead key, quota/balance exhausted, rate limited, overloaded) — retry the
@@ -91,11 +157,14 @@ async def handle_request(
     provider: ProviderConfig,
     model_override: str | None,
     route: RouteConfig,
+    scheduler: QuotaScheduler | None = None,
+    request=None,
 ) -> JSONResponse | StreamingResponse:
     if model_override:
         body_json["model"] = model_override
 
     model = body_json.get("model", "")
+    _normalize_effort_for_model(body_json, model, provider.wire)
     if provider.wire == "responses":
         # Responses wire: passthrough of the OpenAI Responses body; image
         # items (input_image) are left as-is — an honest upstream 4xx beats
@@ -112,19 +181,32 @@ async def handle_request(
     body = json.dumps(body_json, ensure_ascii=False).encode()
     is_stream = body_json.get("stream", False)
 
-    # Key fallback: try keys starting from the route's active-key pointer.
-    # When a key fails with a retryable error the pointer advances to the
-    # next key (in memory), so later requests start from the working key.
-    # Each key is tried at most once — if the whole circle fails, the last
-    # error is returned. Streaming responses can only fall back before the
-    # upstream returns 200 (once bytes flow to the client the response is
-    # committed).
     keys = provider.api_keys
     n = len(keys)
-    start = route.key_index % n
+    use_scheduler = (
+        scheduler is not None
+        and provider.scheduling is not None
+        and provider.scheduling.enabled
+    )
+
+    if use_scheduler:
+        assert scheduler is not None
+        await scheduler.ensure_quotas(client, provider)
+        plan = scheduler.plan_candidates(provider, body_json, route)
+        candidate_indices = plan.candidate_indices
+        logger.info(
+            "Provider %s: dispatch plan %s -> order %s",
+            provider.name,
+            plan.reason,
+            [f"#{i + 1}" + (f"[{keys[i].note}]" if keys[i].note else "") for i in candidate_indices],
+        )
+    else:
+        plan = None
+        start = route.key_index % n
+        candidate_indices = [(start + step) % n for step in range(n)]
+
     last_error: JSONResponse | None = None
-    for step in range(n):
-        index = (start + step) % n
+    for step, index in enumerate(candidate_indices):
         entry = keys[index]
         if step > 0:
             logger.warning(
@@ -132,29 +214,194 @@ async def handle_request(
                 provider.name, index + 1, _mask_key(entry.key),
                 f" [{entry.note}]" if entry.note else "",
             )
+
+        if use_scheduler and scheduler is not None:
+            _, disconnected = await scheduler.acquire_pacing_slot(provider, entry, index, request=request)
+            if disconnected:
+                logger.info("Client disconnected while pacing %s key #%d", provider.name, index + 1)
+                return _error_json("api_error", "Client disconnected while waiting for pacing slot", 499)
+            assert plan is not None
+            scheduler.mark_inflight_start(provider, entry, is_new_prefix=(plan.is_new_prefix and step == 0))
+
         headers = _build_upstream_headers(incoming_headers, entry.key, provider.wire)
         if is_stream:
-            resp, retryable = await _stream_proxy(client, url, headers, body, provider.name)
+            def _make_stream_done(idx: int, ent):
+                def _on_done(obs: UsageObservation) -> None:
+                    if use_scheduler and scheduler is not None and plan is not None:
+                        scheduler.mark_inflight_end(provider, ent)
+                        scheduler.record_success(provider, plan, idx, obs)
+                return _on_done
+
+            resp, retryable = await _stream_proxy(
+                client,
+                url,
+                headers,
+                body,
+                provider.name,
+                on_stream_done=_make_stream_done(index, entry) if use_scheduler else None,
+            )
+            if not retryable:
+                if not isinstance(resp, StreamingResponse) and use_scheduler and scheduler is not None:
+                    scheduler.mark_inflight_end(provider, entry)
+                logger.info(
+                    "Provider %s: served by key #%d (%s%s)",
+                    provider.name, index + 1, _mask_key(entry.key),
+                    f" [{entry.note}]" if entry.note else "",
+                )
+                return resp
+            if use_scheduler and scheduler is not None:
+                scheduler.mark_inflight_end(provider, entry)
+                scheduler.record_failure(client, provider, entry, index, resp.status_code)
         else:
-            resp, retryable = await _regular_proxy(client, url, headers, body, provider.name, strip_images)
-        if not retryable:
-            logger.info(
-                "Provider %s: served by key #%d (%s%s)",
-                provider.name, index + 1, _mask_key(entry.key),
-                f" [{entry.note}]" if entry.note else "",
-            )
-            return resp
+            try:
+                resp, retryable, usage_obs = await _regular_proxy(
+                    client, url, headers, body, provider.name, strip_images,
+                )
+            finally:
+                if use_scheduler and scheduler is not None:
+                    scheduler.mark_inflight_end(provider, entry)
+            if not retryable:
+                if use_scheduler and scheduler is not None and plan is not None and resp.status_code == 200:
+                    scheduler.record_success(provider, plan, index, usage_obs)
+                logger.info(
+                    "Provider %s: served by key #%d (%s%s)",
+                    provider.name, index + 1, _mask_key(entry.key),
+                    f" [{entry.note}]" if entry.note else "",
+                )
+                return resp
+            if use_scheduler and scheduler is not None:
+                scheduler.record_failure(client, provider, entry, index, resp.status_code)
+
         last_error = resp if isinstance(resp, JSONResponse) else last_error
-        route.key_index = (index + 1) % n
-        if step < n - 1:
-            logger.warning(
-                "Provider %s key #%d (%s%s) failed; switching active key to #%d",
-                provider.name, index + 1, _mask_key(entry.key),
-                f" [{entry.note}]" if entry.note else "",
-                (index + 1) % n + 1,
-            )
+        if not use_scheduler:
+            route.key_index = (index + 1) % n
+            if step < len(candidate_indices) - 1:
+                logger.warning(
+                    "Provider %s key #%d (%s%s) failed; switching active key to #%d",
+                    provider.name, index + 1, _mask_key(entry.key),
+                    f" [{entry.note}]" if entry.note else "",
+                    (index + 1) % n + 1,
+                )
 
     logger.error("Provider %s: all %d key(s) failed", provider.name, n)
+    assert last_error is not None
+    return last_error
+
+
+async def handle_pool_request(
+    client: httpx.AsyncClient,
+    body_json: dict,
+    incoming_headers: dict[str, str],
+    targets: list[tuple[ProviderConfig, str, float]],
+    route: RouteConfig,
+    scheduler: QuotaScheduler,
+    request=None,
+) -> JSONResponse | StreamingResponse:
+    """Proxy a request across a multi-target virtual model pool (e.g. ``pro-model``).
+
+    All ``(provider, model, key)`` entries across ``targets`` are ranked under
+    one unified quota-aware scheduler with prefix stickiness (same target ->
+    same model other keys -> cross-model fallback) and 5h GCRA pacing.
+    """
+    sched_cfg = route.scheduling or SchedulingConfig(enabled=True)
+    scope = f"pool:{route.pattern.pattern}"
+    await scheduler.ensure_pool_quotas(client, targets, sched_cfg)
+
+    has_images = _has_image_content(body_json)
+    plan = scheduler.plan_pool_candidates(
+        scope,
+        targets,
+        body_json,
+        sched_cfg,
+        wire="anthropic",
+        prefer_multimodal_models=MULTIMODAL_MODELS if has_images else None,
+    )
+    logger.info(
+        "Pool %s: dispatch plan %s -> order %s",
+        route.pattern.pattern,
+        plan.reason,
+        [c.label for c in plan.candidates[:6]] + (["..."] if len(plan.candidates) > 6 else []),
+    )
+
+    is_stream = body_json.get("stream", False)
+    last_error: JSONResponse | None = None
+
+    for step, cand in enumerate(plan.candidates):
+        provider = cand.provider
+        entry = cand.entry
+        if step > 0:
+            logger.warning(
+                "Pool %s: falling back to %s (%s)",
+                route.pattern.pattern, cand.label, _mask_key(entry.key),
+            )
+
+        _, disconnected = await scheduler.acquire_pacing_slot(
+            provider, entry, cand.key_index, request=request, sched_cfg=sched_cfg,
+        )
+        if disconnected:
+            logger.info("Client disconnected while pacing pool target %s", cand.label)
+            return _error_json("api_error", "Client disconnected while waiting for pacing slot", 499)
+
+        scheduler.mark_inflight_start(provider, entry, is_new_prefix=(plan.is_new_prefix and step == 0))
+
+        # Per-candidate body copy so model rewrite, effort mapping, and image
+        # stripping don't leak across fallbacks.
+        cand_body_json = copy.deepcopy(body_json)
+        cand_body_json["model"] = cand.model
+        _normalize_effort_for_model(cand_body_json, cand.model, provider.wire)
+        if provider.wire == "responses":
+            url = f"{provider.base_url}/responses"
+            strip_images = False
+        else:
+            url = f"{provider.base_url}/v1/messages"
+            strip_images = has_images and not _model_supports_multimodal(cand.model)
+            if strip_images:
+                _strip_images_from_request(cand_body_json)
+                logger.info("Pool %s: stripped image content for non-multimodal target %s", route.pattern.pattern, cand.model)
+
+        payload = json.dumps(cand_body_json, ensure_ascii=False).encode()
+        headers = _build_upstream_headers(incoming_headers, entry.key, provider.wire)
+
+        if is_stream:
+            def _make_done(c: PoolCandidate):
+                def _on_done(obs: UsageObservation) -> None:
+                    scheduler.mark_inflight_end(c.provider, c.entry)
+                    scheduler.record_pool_success(sched_cfg, plan, c, obs)
+                return _on_done
+
+            resp, retryable = await _stream_proxy(
+                client, url, headers, payload, provider.name, on_stream_done=_make_done(cand),
+            )
+            if not retryable:
+                if not isinstance(resp, StreamingResponse):
+                    scheduler.mark_inflight_end(provider, entry)
+                logger.info(
+                    "Pool %s: served by %s (%s)",
+                    route.pattern.pattern, cand.label, _mask_key(entry.key),
+                )
+                return resp
+            scheduler.mark_inflight_end(provider, entry)
+            scheduler.record_failure(client, provider, entry, cand.key_index, resp.status_code, sched_cfg=sched_cfg)
+        else:
+            try:
+                resp, retryable, usage_obs = await _regular_proxy(
+                    client, url, headers, payload, provider.name, strip_images,
+                )
+            finally:
+                scheduler.mark_inflight_end(provider, entry)
+            if not retryable:
+                if resp.status_code == 200:
+                    scheduler.record_pool_success(sched_cfg, plan, cand, usage_obs)
+                logger.info(
+                    "Pool %s: served by %s (%s)",
+                    route.pattern.pattern, cand.label, _mask_key(entry.key),
+                )
+                return resp
+            scheduler.record_failure(client, provider, entry, cand.key_index, resp.status_code, sched_cfg=sched_cfg)
+
+        last_error = resp if isinstance(resp, JSONResponse) else last_error
+
+    logger.error("Pool %s: all %d candidate(s) failed", route.pattern.pattern, len(plan.candidates))
     assert last_error is not None
     return last_error
 
@@ -166,29 +413,30 @@ async def _regular_proxy(
     body: bytes,
     provider_name: str,
     images_stripped: bool = False,
-) -> tuple[JSONResponse, bool]:
-    """POST one attempt. Returns (response, retryable_with_next_key)."""
+) -> tuple[JSONResponse, bool, UsageObservation | None]:
+    """POST one attempt. Returns (response, retryable_with_next_key, usage_obs)."""
     try:
         resp = await client.post(url, headers=headers, content=body)
     except httpx.ConnectError as exc:
         logger.error("Provider %s unreachable: %s", provider_name, exc)
-        return _error_json("api_error", f"Provider unreachable: {provider_name}", 502), True
+        return _error_json("api_error", f"Provider unreachable: {provider_name}", 502), True, None
     except httpx.TimeoutException as exc:
         logger.error("Provider %s timed out: %s", provider_name, exc)
-        return _error_json("api_error", f"Provider timed out: {provider_name}", 504), True
+        return _error_json("api_error", f"Provider timed out: {provider_name}", 504), True, None
 
     if resp.status_code in FALLBACK_STATUSES:
-        return _upstream_error(resp), True
+        return _upstream_error(resp), True, None
 
     try:
         data = resp.json()
     except Exception:
-        return _error_json("api_error", resp.text[:500], resp.status_code), False
+        return _error_json("api_error", resp.text[:500], resp.status_code), False, None
 
     if images_stripped and resp.status_code == 200:
         _add_note_to_response(data)
 
-    return JSONResponse(data, status_code=resp.status_code), False
+    usage_obs = extract_json_usage(data) if resp.status_code == 200 else None
+    return JSONResponse(data, status_code=resp.status_code), False, usage_obs
 
 
 def _upstream_error(resp: httpx.Response) -> JSONResponse:
@@ -205,6 +453,7 @@ async def _stream_proxy(
     headers: dict[str, str],
     body: bytes,
     provider_name: str,
+    on_stream_done=None,
 ) -> tuple[JSONResponse | StreamingResponse, bool]:
     """Open one streaming attempt. Returns (response, retryable_with_next_key)."""
     try:
@@ -226,14 +475,23 @@ async def _stream_proxy(
             data = {"type": "error", "error": {"type": "api_error", "message": error_body.decode(errors="replace")[:500]}}
         return JSONResponse(data, status_code=upstream.status_code), upstream.status_code in FALLBACK_STATUSES
 
+    sniffer = StreamUsageSniffer() if on_stream_done is not None else None
+
     async def generate():
         try:
             async for chunk in upstream.aiter_bytes():
+                if sniffer is not None:
+                    sniffer.feed(chunk)
                 yield chunk
         except httpx.ReadError:
             logger.error("Upstream %s connection lost during streaming", provider_name)
         finally:
             await upstream.aclose()
+            if on_stream_done is not None and sniffer is not None:
+                try:
+                    on_stream_done(sniffer.obs)
+                except Exception:
+                    logger.debug("Stream completion callback error", exc_info=True)
 
     return StreamingResponse(
         generate(),

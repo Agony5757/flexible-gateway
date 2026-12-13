@@ -17,13 +17,14 @@ from starlette.routing import Route
 from flexgate.config import GatewayConfig, load_config
 from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
-from flexgate.proxy import handle_request
+from flexgate.proxy import handle_pool_request, handle_request
 from flexgate.responses import (
     TranslationError,
     responses_request_to_anthropic,
     translate_response,
 )
-from flexgate.router import NoRouteMatchError, resolve
+from flexgate.router import NoRouteMatchError, resolve, resolve_pool_targets
+from flexgate.scheduler import QuotaScheduler
 
 logger = logging.getLogger("flexgate")
 
@@ -53,12 +54,29 @@ async def messages(request: Request) -> JSONResponse:
     except NoRouteMatchError as exc:
         return _error_json("not_found_error", str(exc), 503)
 
+    incoming_headers = dict(request.headers)
+    scheduler: QuotaScheduler | None = getattr(request.app.state, "scheduler", None)
+    if route.is_pool:
+        targets = resolve_pool_targets(config, route)
+        pool_label = f"pool({','.join(f'{p.name}/{m}' for p, m, _ in targets)})"
+        logger.info("[%s] %s -> %s", schedule_name, model_name, pool_label)
+        assert scheduler is not None
+        resp = await handle_pool_request(
+            client, body_json, incoming_headers, targets, route, scheduler, request=request,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "[%s] %s -> %s | %s | %dms",
+            schedule_name, model_name, pool_label, resp.status_code, elapsed_ms,
+        )
+        return resp
+
     display_model = model_override or model_name
     logger.info("[%s] %s -> %s (%s)", schedule_name, model_name, provider.name, display_model)
 
-    incoming_headers = dict(request.headers)
     resp = await handle_request(
         client, body_bytes, body_json, incoming_headers, provider, model_override, route,
+        scheduler=scheduler, request=request,
     )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -102,9 +120,33 @@ async def responses(request: Request) -> JSONResponse:
     )
 
     incoming_headers = dict(request.headers)
+    scheduler: QuotaScheduler | None = getattr(request.app.state, "scheduler", None)
+    if route.is_pool:
+        targets = resolve_pool_targets(config, route)
+        pool_label = f"pool({','.join(f'{p.name}/{m}' for p, m, _ in targets)})"
+        logger.info("[%s] %s -> %s [responses->pool]", schedule_name, model_name, pool_label)
+        try:
+            anthropic_body, ctx = responses_request_to_anthropic(
+                body_json, model=model_name or display_model, forward_effort=True,
+            )
+        except TranslationError as exc:
+            return error_json(str(exc), 400, "invalid_request_error", "invalid_request")
+        assert scheduler is not None
+        upstream = await handle_pool_request(
+            client, anthropic_body, incoming_headers, targets, route, scheduler, request=request,
+        )
+        resp = translate_response(upstream, ctx)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "[%s] %s -> %s [responses->pool] | %s | %dms",
+            schedule_name, model_name, pool_label, resp.status_code, elapsed_ms,
+        )
+        return resp
+
     if native:
         resp = await handle_request(
             client, body_bytes, body_json, incoming_headers, provider, model_override, route,
+            scheduler=scheduler, request=request,
         )
     else:
         try:
@@ -113,6 +155,7 @@ async def responses(request: Request) -> JSONResponse:
             return error_json(str(exc), 400, "invalid_request_error", "invalid_request")
         upstream = await handle_request(
             client, b"", anthropic_body, incoming_headers, provider, model_override, route,
+            scheduler=scheduler, request=request,
         )
         resp = translate_response(upstream, ctx)
 
@@ -179,6 +222,7 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=10, read=3600, write=10, pool=10),
     )
+    scheduler = QuotaScheduler()
 
     routes = [
         Route("/v1/messages", messages, methods=["POST"]),
@@ -196,6 +240,7 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
     async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:
         app.state.config = config
         app.state.client = client
+        app.state.scheduler = scheduler
         watcher = asyncio.create_task(_watch_config(app, config_path))
 
         def _handle_sigusr1(signum, frame):
@@ -211,4 +256,6 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
             watcher.cancel()
         await client.aclose()
 
-    return Starlette(routes=routes, lifespan=lifespan)
+    app = Starlette(routes=routes, lifespan=lifespan)
+    app.state.scheduler = scheduler
+    return app

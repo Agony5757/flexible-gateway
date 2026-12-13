@@ -64,6 +64,18 @@ def _collect_targets(config: GatewayConfig) -> list[tuple[ProviderConfig, str | 
         all_routes.extend(entry.routes)
 
     for route in all_routes:
+        if route.targets:
+            for t in route.targets:
+                provider = config.providers.get(t.provider_name)
+                if provider is None:
+                    continue
+                model = t.model or provider.default_model
+                key = (t.provider_name, model)
+                if key in seen:
+                    continue
+                seen.add(key)
+                targets.append((provider, model))
+            continue
         provider = config.providers.get(route.provider_name)
         if provider is None:
             continue

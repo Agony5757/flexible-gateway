@@ -89,12 +89,15 @@ class WindowQuota:
 
     ``remaining_percent`` / ``reset_epoch`` stay None when the platform did
     not report them (displayed as 0% / "no countdown"; null in JSON).
+    ``unlimited`` is True when the window has no cap (e.g. MiniMax
+    ``current_weekly_status == 3`` or ``unlimited_weekly: true`` in config).
     """
 
     remaining_percent: float | None = None
     reset_epoch: float | None = None  # epoch seconds
     window_hours: float | None = None  # e.g. 5.0 for a 5-hour window
     used_text: str | None = None  # used/total text, e.g. "1513/35000 credits"
+    unlimited: bool = False
 
 
 @dataclass
@@ -339,10 +342,18 @@ async def _usage_minimax(
         return ["plan active (no text-model quota data)"], quota, None
     quota.five_hour = _minimax_window(row, "current_interval", "end_time", 5.0)
     quota.weekly = _minimax_window(row, "current_weekly", "weekly_end_time")
+    # MiniMax reports current_weekly_status == 3 for accounts with unbounded
+    # weekly quota (e.g. special plans that only cap the 5h window).
+    if entry.unlimited_weekly is True or (
+        entry.unlimited_weekly is None and row.get("current_weekly_status") == 3
+    ):
+        quota.weekly.unlimited = True
     parts = []
     for label, window, reset in (("5h window", quota.five_hour, "end_time"),
                                  ("weekly", quota.weekly, "weekly_end_time")):
-        if window.remaining_percent is not None:
+        if window.unlimited:
+            parts.append(f"{label} unlimited")
+        elif window.remaining_percent is not None:
             used = f", used {window.used_text}" if window.used_text else ""
             parts.append(f"{label} remaining {window.remaining_percent:g}%{used} "
                          f"(reset {_fmt_epoch_ms(row.get(reset))})")
@@ -751,6 +762,11 @@ async def check_key_usage(
     if adapter is not None:
         lines, quota, err = await adapter(client, provider, entry, timeout)
         if err is None:
+            if quota is not None and entry.unlimited_weekly is True:
+                if quota.weekly is None:
+                    quota.weekly = WindowQuota(unlimited=True)
+                else:
+                    quota.weekly.unlimited = True
             return UsageResult(provider.name, label, method, True, lines, quota=quota, **meta)
         logger.debug("usage adapter %s failed for %s: %s; falling back to probe", method, provider.name, err)
         probe_lines, probe_err = await _probe_chat(client, provider, key, timeout)
@@ -889,6 +905,8 @@ def result_to_dict(result: UsageResult, *, verbose: bool = False, now: float | N
             out["window_hours"] = wq.window_hours
         if wq.used_text is not None:
             out["used"] = wq.used_text
+        if wq.unlimited:
+            out["unlimited"] = True
         return out
 
     quota = result.quota
