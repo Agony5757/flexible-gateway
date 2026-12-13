@@ -18,7 +18,20 @@ from flexgate.scheduler import (
 
 logger = logging.getLogger("flexgate.proxy")
 
-MULTIMODAL_MODELS = {"MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4", "k3.1-pro", "deepseek-flash", "glm-5.4", "glm-4.6v"}
+MULTIMODAL_MODELS = {
+    "MiniMax-M3",
+    "MiniMax-M3.1-Flash",
+    "MiniMax-M4",
+    "k3.1-pro",
+    "k3.1-pro-highspeed",
+    "k3",
+    "k3-256k",
+    "kimi-for-coding",
+    "deepseek-flash",
+    "glm-5.4",
+    "glm-5.3-flash",
+    "glm-4.6v",
+}
 _IMAGE_NOT_SUPPORTED_NOTE = "[flexgate] image message is not handled because multimodal is not supported by the current model"
 
 EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")

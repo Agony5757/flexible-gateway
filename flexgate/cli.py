@@ -1112,13 +1112,18 @@ def _apply_scheduling_field(sched: SchedulingConfig, field_name: str, raw: str) 
     allow_zero = field_name in (
         "weak_sticky_switch_delay_seconds",
         "five_hour_reserve_percent",
+        "five_hour_switch_threshold_percent",
         "five_hour_pace_start_used",
         "max_delay_seconds",
         "cooldown_429_seconds",
     )
     if (allow_zero and val_f < 0) or (not allow_zero and val_f <= 0):
         return False, "must be >= 0" if allow_zero else "must be > 0"
-    if field_name in ("five_hour_reserve_percent", "five_hour_pace_start_used") and val_f > 100:
+    if field_name in (
+        "five_hour_reserve_percent",
+        "five_hour_switch_threshold_percent",
+        "five_hour_pace_start_used",
+    ) and val_f > 100:
         return False, "must be <= 100"
 
     old = getattr(sched, field_name)
@@ -1215,6 +1220,7 @@ def _edit_scheduling_config(stdscr, title: str, sched: SchedulingConfig, *, prov
             ("weak_sticky_switch_delay_seconds", f"{'weak_sticky_switch_delay_seconds':34s} {sched.weak_sticky_switch_delay_seconds:g}s"),
             ("spread_new_requests", f"{'spread_new_requests':34s} {'ON' if sched.spread_new_requests else 'OFF'}  (toggle)"),
             ("poll_interval_seconds", f"{'poll_interval_seconds':34s} {sched.poll_interval_seconds:g}s"),
+            ("five_hour_switch_threshold_percent", f"{'five_hour_switch_threshold_percent':34s} {sched.five_hour_switch_threshold_percent:g}%  (switch key below this 5h %)"),
             ("five_hour_reserve_percent", f"{'five_hour_reserve_percent':34s} {sched.five_hour_reserve_percent:g}%"),
             ("five_hour_pace_start_used", f"{'five_hour_pace_start_used':34s} {sched.five_hour_pace_start_used:g}%"),
             ("max_delay_seconds", f"{'max_delay_seconds':34s} {sched.max_delay_seconds:g}s"),

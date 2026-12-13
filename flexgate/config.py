@@ -70,6 +70,7 @@ class SchedulingConfig:
     weak_sticky_switch_delay_seconds: float = 5.0
     spread_new_requests: bool = True
     five_hour_reserve_percent: float = 5.0
+    five_hour_switch_threshold_percent: float = 10.0
     five_hour_pace_start_used: float = 20.0
     max_delay_seconds: float = 30.0
     cooldown_429_seconds: float = 60.0
@@ -231,13 +232,19 @@ def _parse_scheduling(name: str, raw: object) -> SchedulingConfig | None:
         5.0,
         allow_zero=True,
     )
+    switch_threshold = _parse_positive_float(
+        f"Provider '{name}': scheduling.five_hour_switch_threshold_percent",
+        raw.get("five_hour_switch_threshold_percent"),
+        10.0,
+        allow_zero=True,
+    )
     pace_start = _parse_positive_float(
         f"Provider '{name}': scheduling.five_hour_pace_start_used",
         raw.get("five_hour_pace_start_used"),
         20.0,
         allow_zero=True,
     )
-    if reserve > 100.0 or pace_start > 100.0:
+    if reserve > 100.0 or switch_threshold > 100.0 or pace_start > 100.0:
         raise ValueError(f"Provider '{name}': scheduling percent thresholds must be <= 100")
 
     return SchedulingConfig(
@@ -262,6 +269,7 @@ def _parse_scheduling(name: str, raw: object) -> SchedulingConfig | None:
         ),
         spread_new_requests=spread,
         five_hour_reserve_percent=reserve,
+        five_hour_switch_threshold_percent=switch_threshold,
         five_hour_pace_start_used=pace_start,
         max_delay_seconds=_parse_positive_float(
             f"Provider '{name}': scheduling.max_delay_seconds",
@@ -550,6 +558,7 @@ def _serialize_scheduling(s: SchedulingConfig) -> dict:
         "weak_sticky_switch_delay_seconds": s.weak_sticky_switch_delay_seconds,
         "spread_new_requests": s.spread_new_requests,
         "five_hour_reserve_percent": s.five_hour_reserve_percent,
+        "five_hour_switch_threshold_percent": s.five_hour_switch_threshold_percent,
         "five_hour_pace_start_used": s.five_hour_pace_start_used,
         "max_delay_seconds": s.max_delay_seconds,
         "cooldown_429_seconds": s.cooldown_429_seconds,

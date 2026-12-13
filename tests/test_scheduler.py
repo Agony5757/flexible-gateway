@@ -73,8 +73,10 @@ class ModelPassthroughTests(unittest.TestCase):
         self.assertTrue(_model_supports_multimodal("MiniMax-M3.1-Flash"))
         self.assertTrue(_model_supports_multimodal("MiniMax-M3"))
         self.assertTrue(_model_supports_multimodal("k3.1-pro"))
+        self.assertTrue(_model_supports_multimodal("kimi-for-coding"))
         self.assertTrue(_model_supports_multimodal("deepseek-flash"))
         self.assertTrue(_model_supports_multimodal("glm-5.4"))
+        self.assertTrue(_model_supports_multimodal("glm-5.3-flash"))
         self.assertFalse(_model_supports_multimodal("glm-5.3"))
 
     def test_five_level_effort_mapping_per_model(self):
@@ -267,6 +269,68 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         )
         plan = sched.plan_candidates(prov, {"model": "m", "messages": [{"role": "user", "content": "hi"}]}, route)
         self.assertEqual(plan.candidate_indices, [1, 0])
+
+    def test_low_5h_threshold_switches_key_instead_of_starting_new_session(self):
+        mono = FakeClock(1000.0)
+        wall = FakeClock(1_800_000_000.0)
+        sched = QuotaScheduler(clock_mono=mono, clock_wall=wall)
+        prov = self._make_provider(prefix_sticky="weak", spread=False)
+        prov.scheduling.five_hour_switch_threshold_percent = 10.0
+        route = RouteConfig(re.compile("^MiniMax"), "minimax", preserve_model=True)
+
+        # ywj (#2): highest weekly urgency (84% resetting in 2h), BUT 5h dropped to 8% (< 10% threshold!)
+        # tmy (#1): 5h=80% (>= 10%), weekly=80% resetting in 3d
+        # main (#0): 5h=90% (>= 10%), weekly=unlimited
+        sched._update_quota_sample(
+            sched.state_for(prov, prov.api_keys[2]),
+            QuotaInfo(five_hour=WindowQuota(8.0, wall() + 3600, 5.0), weekly=WindowQuota(84.0, wall() + 2 * 3600)),
+            wall(),
+        )
+        sched._update_quota_sample(
+            sched.state_for(prov, prov.api_keys[1]),
+            QuotaInfo(five_hour=WindowQuota(80.0, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 3 * 86400)),
+            wall(),
+        )
+        sched._update_quota_sample(
+            sched.state_for(prov, prov.api_keys[0]),
+            QuotaInfo(five_hour=WindowQuota(90.0, wall() + 3600, 5.0), weekly=WindowQuota(100.0, wall() + 86400, unlimited=True)),
+            wall(),
+        )
+
+        # 1. Fresh request must NOT start on ywj (#2); it must switch to Ready key tmy (#1) first,
+        # placing low-5h ywj (#2) behind all Ready keys (#1, #0).
+        body = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "brand new task"}]}
+        plan = sched.plan_candidates(prov, body, route)
+        self.assertEqual(plan.candidate_indices, [1, 0, 2])
+        self.assertIn("skipped-low5h:#3", plan.reason)
+
+        # 2. Sticky session previously on ywj (#2): in weak mode, once ywj drops below 10%,
+        # yields to Ready key tmy (#1).
+        turn1 = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "existing conv"}]}
+        h1 = extract_prefix_hashes(turn1)
+        sched.prefix_cache.record("minimax", h1, key_index=2, now=mono(), ttl=3600.0, max_entries=64)
+        plan_weak = sched.plan_candidates(prov, turn1, route)
+        self.assertEqual(plan_weak.candidate_indices[0], 1)
+        self.assertIn("low5h", plan_weak.reason)
+
+        # 3. In strict mode, existing sticky conversation stays on ywj (#2), while brand new task still switches to tmy (#1).
+        prov.scheduling.prefix_sticky = "strict"
+        plan_strict_old = sched.plan_candidates(prov, turn1, route)
+        self.assertEqual(plan_strict_old.candidate_indices[0], 2)
+        plan_strict_new = sched.plan_candidates(prov, body, route)
+        self.assertEqual(plan_strict_new.candidate_indices[0], 1)
+
+        # 4. If ALL keys drop below 10% (none Ready), gracefully fall back to Tier-2 keys (never error out).
+        prov.scheduling.prefix_sticky = "weak"
+        for idx, rem5 in [(0, 6.0), (1, 7.0), (2, 8.0)]:
+            sched._update_quota_sample(
+                sched.state_for(prov, prov.api_keys[idx]),
+                QuotaInfo(five_hour=WindowQuota(rem5, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 3 * 86400, unlimited=(idx == 0))),
+                wall(),
+            )
+        plan_all_low = sched.plan_candidates(prov, body, route)
+        self.assertEqual(len(plan_all_low.candidate_indices), 3)
+        self.assertIn(plan_all_low.candidate_indices[0], (0, 1, 2))
 
     def test_spread_new_requests_and_inflight_concurrency(self):
         mono = FakeClock(1000.0)
@@ -510,6 +574,9 @@ class ConfigUsageAndEditHelpersTests(unittest.IsolatedAsyncioTestCase):
         ok, _ = _apply_scheduling_field(sched, "max_delay_seconds", "15")
         self.assertTrue(ok)
         self.assertEqual(sched.max_delay_seconds, 15.0)
+        ok_sw, _ = _apply_scheduling_field(sched, "five_hour_switch_threshold_percent", "15")
+        self.assertTrue(ok_sw)
+        self.assertEqual(sched.five_hour_switch_threshold_percent, 15.0)
         bad, _ = _apply_scheduling_field(sched, "five_hour_reserve_percent", "150")
         self.assertFalse(bad)
 
@@ -720,6 +787,58 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
                     })
                     self.assertEqual(r_xh.status_code, 200)
                     self.assertEqual(captured_bodies[-1]["output_config"]["effort"], "max")
+
+    def test_pool_low_5h_switches_to_ready_same_model_key_first(self):
+        cfg = self._build_pool_config()
+        route = cfg.routes[0]
+        route.scheduling.five_hour_switch_threshold_percent = 12.0
+        route.scheduling.spread_new_requests = False
+        mono = FakeClock(1000.0)
+        wall = FakeClock(1_800_000_000.0)
+        sched = QuotaScheduler(clock_mono=mono, clock_wall=wall)
+        targets = [(cfg.providers[t.provider_name], t.model, t.weight) for t in route.targets]
+
+        # Give minimax #3 (ywj) urgent weekly (84% in 2h) but 5h=9% (< 12% switch threshold),
+        # while minimax #2 (tmy) has 5h=80% (>= 12%), weekly=80% in 3d.
+        mm = cfg.providers["minimax"]
+        sched._update_quota_sample(
+            sched.state_for(mm, mm.api_keys[2]),
+            QuotaInfo(five_hour=WindowQuota(9.0, wall() + 3600, 5.0), weekly=WindowQuota(84.0, wall() + 2 * 3600)),
+            wall(),
+        )
+        sched._update_quota_sample(
+            sched.state_for(mm, mm.api_keys[1]),
+            QuotaInfo(five_hour=WindowQuota(80.0, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 3 * 86400)),
+            wall(),
+        )
+        for prov_name in ("kimi", "zhipu", "zhipu-team"):
+            for k in cfg.providers[prov_name].api_keys:
+                sched._update_quota_sample(
+                    sched.state_for(cfg.providers[prov_name], k),
+                    QuotaInfo(five_hour=WindowQuota(90.0, wall() + 3600, 5.0), weekly=WindowQuota(40.0, wall() + 5 * 86400)),
+                    wall(),
+                )
+        sched._update_quota_sample(
+            sched.state_for(mm, mm.api_keys[0]),
+            QuotaInfo(five_hour=WindowQuota(90.0, wall() + 3600, 5.0), weekly=WindowQuota(100.0, wall() + 86400, unlimited=True)),
+            wall(),
+        )
+
+        # New session skips low-5h minimax#3 and picks Ready minimax#2
+        body = {"model": "pro-model", "messages": [{"role": "user", "content": "fresh pool"}]}
+        plan = sched.plan_pool_candidates("pool:^pro-model$", targets, body, route.scheduling)
+        self.assertEqual(plan.candidates[0].binding, ("minimax", "deepseek-flash", 1))
+        self.assertIn("skipped-low5h:1", plan.reason)
+
+        # Sticky weak session previously on minimax#3 yields to Ready same-model minimax#2
+        h = extract_prefix_hashes(body)
+        sched.prefix_cache.record(
+            "pool:^pro-model$", h, key_index=2, now=mono(), ttl=3600.0, max_entries=64,
+            target_provider="minimax", target_model="deepseek-flash",
+        )
+        plan2 = sched.plan_pool_candidates("pool:^pro-model$", targets, body, route.scheduling)
+        self.assertEqual(plan2.candidates[0].binding, ("minimax", "deepseek-flash", 1))
+        self.assertIn("low5h", plan2.reason)
 
 
 if __name__ == "__main__":

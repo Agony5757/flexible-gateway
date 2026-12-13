@@ -548,13 +548,20 @@ class QuotaScheduler:
             if is_placeholder_key(entry.key):
                 continue
             state = self.state_for(provider, entry)
+            five_rem = self._five_hour_remaining(state.quota)
+            low_water = max(20.0, cfg.five_hour_switch_threshold_percent * 2.0)
+            eff_interval = (
+                min(cfg.poll_interval_seconds, 15.0)
+                if (five_rem is not None and five_rem < low_water)
+                else cfg.poll_interval_seconds
+            )
             if state.last_poll_mono == 0.0:
                 initial_tasks.append(
-                    self._poll_one(client, provider, entry, idx, timeout=4.0, poll_interval_override=cfg.poll_interval_seconds)
+                    self._poll_one(client, provider, entry, idx, timeout=4.0, poll_interval_override=eff_interval)
                 )
-            elif force_sync or (now_mono - state.last_poll_mono >= cfg.poll_interval_seconds):
+            elif force_sync or (now_mono - state.last_poll_mono >= eff_interval):
                 refresh_tasks.append(
-                    self._poll_one(client, provider, entry, idx, timeout=5.0, poll_interval_override=cfg.poll_interval_seconds)
+                    self._poll_one(client, provider, entry, idx, timeout=5.0, poll_interval_override=eff_interval)
                 )
 
         if initial_tasks:
@@ -760,13 +767,27 @@ class QuotaScheduler:
         score = weekly_score * five_h_guard * delay_factor * spread_factor
         return available, state.in_flight, score, est_wait
 
+    def _is_below_switch_threshold(self, state: KeyRuntimeState, cfg: SchedulingConfig) -> bool:
+        """True when this key's 5h remaining% fell below the auto-switch threshold."""
+        if cfg.five_hour_switch_threshold_percent <= 0.0:
+            return False
+        five_rem = self._five_hour_remaining(state.quota)
+        return five_rem is not None and five_rem < cfg.five_hour_switch_threshold_percent
+
     def plan_candidates(
         self,
         provider: ProviderConfig,
         body_json: dict,
         route: RouteConfig,
     ) -> DispatchPlan:
-        """Return ordered candidate key indices and prefix match metadata."""
+        """Return ordered candidate key indices and prefix match metadata.
+
+        Three-tier ordering:
+        1. Ready keys: available and 5h >= ``five_hour_switch_threshold_percent``
+        2. Low-5h reserve keys: available but 5h < threshold (no new sessions
+           started here while any Ready key exists; fallback + pacing only)
+        3. Unavailable keys: 429 cooldown or 0% exhausted (tail last-resort)
+        """
         cfg = provider.scheduling
         n = len(provider.api_keys)
         if cfg is None or not cfg.enabled:
@@ -794,29 +815,36 @@ class QuotaScheduler:
         matched_entry_id = match[0] if match else None
         matched_key_index = match[1].key_index if (match and 0 <= match[1].key_index < n) else None
 
-        # Score every key.
-        scored: list[tuple[bool, int, float, float, int]] = []
-        by_idx: dict[int, tuple[bool, int, float, float]] = {}
+        # Score every key and tag whether its 5h window is below the switch threshold.
+        scored: list[tuple[bool, bool, int, float, float, int]] = []
+        by_idx: dict[int, tuple[bool, bool, int, float, float]] = {}
         for idx, entry in enumerate(provider.api_keys):
             state = self.state_for(provider, entry)
             avail, inflight, score, est_wait = self._score_key(provider, entry, state, cfg)
-            scored.append((avail, inflight, score, est_wait, idx))
-            by_idx[idx] = (avail, inflight, score, est_wait)
+            low_5h = avail and self._is_below_switch_threshold(state, cfg)
+            scored.append((avail, low_5h, inflight, score, est_wait, idx))
+            by_idx[idx] = (avail, low_5h, inflight, score, est_wait)
 
-        # Available keys: least in_flight first, then highest score.
-        # Unavailable keys (cooldown/exhausted): kept at tail as last-resort fallback.
-        available_sorted = sorted(
-            [item for item in scored if item[0]],
-            key=lambda x: (x[1], -x[2], x[4]),
+        ready_sorted = sorted(
+            [item for item in scored if item[0] and not item[1]],
+            key=lambda x: (x[2], -x[3], x[5]),
+        )
+        low5h_sorted = sorted(
+            [item for item in scored if item[0] and item[1]],
+            key=lambda x: (x[2], -x[3], x[5]),
         )
         unavailable_sorted = sorted(
             [item for item in scored if not item[0]],
-            key=lambda x: (-x[2], x[4]),
+            key=lambda x: (-x[3], x[5]),
         )
-        ranked = [item[4] for item in available_sorted] + [item[4] for item in unavailable_sorted]
+        ranked = (
+            [item[5] for item in ready_sorted]
+            + [item[5] for item in low5h_sorted]
+            + [item[5] for item in unavailable_sorted]
+        )
 
         if matched_key_index is not None and cfg.prefix_sticky != "off":
-            m_avail, _, _, m_wait = by_idx[matched_key_index]
+            m_avail, m_low5h, _, _, m_wait = by_idx[matched_key_index]
             if cfg.prefix_sticky == "strict":
                 # Strict sticky: keep bound key unless it's currently cooling or exhausted.
                 if m_avail:
@@ -838,15 +866,20 @@ class QuotaScheduler:
                     reason=f"prefix-strict-bypass(key#{matched_key_index + 1}-unavailable)",
                 )
 
-            # Weak sticky: keep bound key if healthy and not under heavy 5h pacing
-            # compared to an available zero-wait peer.
+            # Weak sticky: switch away when bound key is unavailable, dropped
+            # below 5h switch threshold (while a Ready peer exists), or heavily
+            # paced while a zero-wait Ready peer exists.
+            has_ready_peer = any(item[5] != matched_key_index for item in ready_sorted)
             has_zero_wait_peer = any(
-                item[4] != matched_key_index and item[3] <= 0.25
-                for item in available_sorted
+                item[5] != matched_key_index and item[4] <= 0.25
+                for item in ready_sorted
             )
-            if m_avail and not (
-                m_wait > cfg.weak_sticky_switch_delay_seconds and has_zero_wait_peer
-            ):
+            should_yield = (
+                (not m_avail)
+                or (m_low5h and has_ready_peer)
+                or (m_wait > cfg.weak_sticky_switch_delay_seconds and has_zero_wait_peer)
+            )
+            if not should_yield:
                 ranked = [matched_key_index] + [i for i in ranked if i != matched_key_index]
                 return DispatchPlan(
                     candidate_indices=ranked,
@@ -856,22 +889,28 @@ class QuotaScheduler:
                     is_new_prefix=False,
                     reason=f"prefix-weak(key#{matched_key_index + 1})",
                 )
+            why = "low5h" if (m_avail and m_low5h) else ("paced" if m_avail else "unavail")
             return DispatchPlan(
                 candidate_indices=ranked,
                 prefix_hashes=hashes,
                 matched_entry_id=matched_entry_id,
                 matched_key_index=matched_key_index,
                 is_new_prefix=False,
-                reason=f"prefix-weak-yield(key#{matched_key_index + 1}->key#{ranked[0] + 1})",
+                reason=f"prefix-weak-yield(key#{matched_key_index + 1}-{why}->key#{ranked[0] + 1})",
             )
 
+        skipped_note = (
+            f", skipped-low5h:{','.join(f'#{item[5] + 1}' for item in low5h_sorted)}"
+            if (ready_sorted and low5h_sorted)
+            else ""
+        )
         return DispatchPlan(
             candidate_indices=ranked,
             prefix_hashes=hashes,
             matched_entry_id=None,
             matched_key_index=None,
             is_new_prefix=True,
-            reason=f"balanced(key#{ranked[0] + 1})",
+            reason=f"balanced(key#{ranked[0] + 1}{skipped_note})",
         )
 
     def plan_pool_candidates(
@@ -886,10 +925,12 @@ class QuotaScheduler:
     ) -> PoolDispatchPlan:
         """Rank all ``(provider, model, key)`` candidates across a multi-target pool.
 
-        Prefix hits prefer:
-        1. Exact same ``(provider, model, key_index)`` (preserves cache + thinking context)
-        2. Other healthy keys serving the same model (cross-key cache & style continuity)
-        3. Other models' healthy keys ranked by unified quota + concurrency score
+        New requests always prefer Tier-1 Ready keys (5h >= switch threshold)
+        before falling back to Tier-2 low-5h keys. Prefix hits prefer:
+        1. Exact same ``(provider, model, key_index)`` (unless low-5h/paced in weak mode)
+        2. Other Ready keys serving the same model (cross-key cache & style continuity)
+        3. Other models' Ready keys ranked by weekly-drain-first score
+        4. Low-5h reserve keys and finally unavailable keys as last-resort fallback
         """
         now_mono = self._mono()
         all_candidates: list[PoolCandidate] = []
@@ -919,48 +960,62 @@ class QuotaScheduler:
             else None
         )
 
-        scored: list[tuple[bool, int, float, float, int, PoolCandidate]] = []
-        by_binding: dict[tuple[str, str, int], tuple[bool, int, float, float, PoolCandidate]] = {}
+        scored: list[tuple[bool, bool, int, float, float, int, PoolCandidate]] = []
+        by_binding: dict[tuple[str, str, int], tuple[bool, bool, int, float, float, PoolCandidate]] = {}
         for pos, cand in enumerate(all_candidates):
             state = self.state_for(cand.provider, cand.entry)
             avail, inflight, base_score, est_wait = self._score_key(
                 cand.provider, cand.entry, state, sched_cfg
             )
+            low_5h = avail and self._is_below_switch_threshold(state, sched_cfg)
             mm_bonus = 1.0
             if prefer_multimodal_models is not None:
                 mm_bonus = 1.25 if cand.model in prefer_multimodal_models else 0.75
             score = base_score * cand.weight * mm_bonus
-            scored.append((avail, inflight, score, est_wait, pos, cand))
-            by_binding[cand.binding] = (avail, inflight, score, est_wait, cand)
+            scored.append((avail, low_5h, inflight, score, est_wait, pos, cand))
+            by_binding[cand.binding] = (avail, low_5h, inflight, score, est_wait, cand)
 
-        available_sorted = sorted(
-            [item for item in scored if item[0]],
-            key=lambda x: (x[1], -x[2], x[4]),
+        ready_sorted = sorted(
+            [item for item in scored if item[0] and not item[1]],
+            key=lambda x: (x[2], -x[3], x[5]),
+        )
+        low5h_sorted = sorted(
+            [item for item in scored if item[0] and item[1]],
+            key=lambda x: (x[2], -x[3], x[5]),
         )
         unavailable_sorted = sorted(
             [item for item in scored if not item[0]],
-            key=lambda x: (-x[2], x[4]),
+            key=lambda x: (-x[3], x[5]),
         )
-        ranked_all = [item[5] for item in available_sorted] + [item[5] for item in unavailable_sorted]
+        active_sorted = ready_sorted + low5h_sorted
+        ranked_all = [item[6] for item in active_sorted] + [item[6] for item in unavailable_sorted]
 
         if matched_binding is not None and matched_binding in by_binding and sched_cfg.prefix_sticky != "off":
-            m_avail, _, _, m_wait, m_cand = by_binding[matched_binding]
-            same_model_avail = [
-                item[5] for item in available_sorted
-                if item[5].model == m_cand.model and item[5].binding != matched_binding
+            m_avail, m_low5h, _, _, m_wait, m_cand = by_binding[matched_binding]
+            same_model_ready = [
+                item[6] for item in ready_sorted
+                if item[6].model == m_cand.model and item[6].binding != matched_binding
             ]
-            other_avail = [
-                item[5] for item in available_sorted
-                if item[5].model != m_cand.model
+            other_ready = [
+                item[6] for item in ready_sorted
+                if item[6].model != m_cand.model
+            ]
+            same_model_low5h = [
+                item[6] for item in low5h_sorted
+                if item[6].model == m_cand.model and item[6].binding != matched_binding
+            ]
+            other_low5h = [
+                item[6] for item in low5h_sorted
+                if item[6].model != m_cand.model
             ]
             tail_unavail = [
-                item[5] for item in unavailable_sorted
-                if item[5].binding != matched_binding
+                item[6] for item in unavailable_sorted
+                if item[6].binding != matched_binding
             ]
 
             if sched_cfg.prefix_sticky == "strict":
                 if m_avail:
-                    ordered = [m_cand] + same_model_avail + other_avail + tail_unavail
+                    ordered = [m_cand] + same_model_ready + other_ready + same_model_low5h + other_low5h + tail_unavail
                     return PoolDispatchPlan(
                         scope=scope,
                         candidates=ordered,
@@ -970,7 +1025,7 @@ class QuotaScheduler:
                         is_new_prefix=False,
                         reason=f"pool-strict({m_cand.label})",
                     )
-                ordered = same_model_avail + other_avail + [m_cand] + tail_unavail
+                ordered = same_model_ready + other_ready + same_model_low5h + other_low5h + [m_cand] + tail_unavail
                 return PoolDispatchPlan(
                     scope=scope,
                     candidates=ordered,
@@ -981,15 +1036,18 @@ class QuotaScheduler:
                     reason=f"pool-strict-bypass({m_cand.label}->{ordered[0].label})",
                 )
 
-            # Weak sticky: keep bound target unless unavailable or heavily paced while a zero-wait peer exists.
+            has_ready_peer = any(item[6].binding != matched_binding for item in ready_sorted)
             has_zero_wait_peer = any(
-                item[5].binding != matched_binding and item[3] <= 0.25
-                for item in available_sorted
+                item[6].binding != matched_binding and item[4] <= 0.25
+                for item in ready_sorted
             )
-            if m_avail and not (
-                m_wait > sched_cfg.weak_sticky_switch_delay_seconds and has_zero_wait_peer
-            ):
-                ordered = [m_cand] + same_model_avail + other_avail + tail_unavail
+            should_yield = (
+                (not m_avail)
+                or (m_low5h and has_ready_peer)
+                or (m_wait > sched_cfg.weak_sticky_switch_delay_seconds and has_zero_wait_peer)
+            )
+            if not should_yield:
+                ordered = [m_cand] + same_model_ready + other_ready + same_model_low5h + other_low5h + tail_unavail
                 return PoolDispatchPlan(
                     scope=scope,
                     candidates=ordered,
@@ -999,18 +1057,19 @@ class QuotaScheduler:
                     is_new_prefix=False,
                     reason=f"pool-weak({m_cand.label})",
                 )
-            # Yield: still prefer same-model zero-wait peers before crossing models.
-            same_model_ready = [
-                item[5] for item in available_sorted
-                if item[5].model == m_cand.model
-                and item[5].binding != matched_binding
-                and item[3] <= sched_cfg.weak_sticky_switch_delay_seconds
+            # Yield: prefer same-model Ready peers before crossing models.
+            same_model_unpaced = [
+                item[6] for item in ready_sorted
+                if item[6].model == m_cand.model
+                and item[6].binding != matched_binding
+                and item[4] <= sched_cfg.weak_sticky_switch_delay_seconds
             ]
-            if same_model_ready:
-                rest = [c for c in ranked_all if c.binding not in {x.binding for x in same_model_ready}]
-                ordered = same_model_ready + rest
+            if same_model_unpaced:
+                chosen_set = {x.binding for x in same_model_unpaced}
+                ordered = same_model_unpaced + [c for c in ranked_all if c.binding not in chosen_set]
             else:
                 ordered = ranked_all
+            why = "low5h" if (m_avail and m_low5h) else ("paced" if m_avail else "unavail")
             return PoolDispatchPlan(
                 scope=scope,
                 candidates=ordered,
@@ -1018,9 +1077,14 @@ class QuotaScheduler:
                 matched_entry_id=matched_entry_id,
                 matched_binding=matched_binding,
                 is_new_prefix=False,
-                reason=f"pool-weak-yield({m_cand.label}->{ordered[0].label})",
+                reason=f"pool-weak-yield({m_cand.label}-{why}->{ordered[0].label})",
             )
 
+        skipped_note = (
+            f", skipped-low5h:{len(low5h_sorted)}"
+            if (ready_sorted and low5h_sorted)
+            else ""
+        )
         return PoolDispatchPlan(
             scope=scope,
             candidates=ranked_all,
@@ -1028,7 +1092,7 @@ class QuotaScheduler:
             matched_entry_id=None,
             matched_binding=None,
             is_new_prefix=True,
-            reason=f"pool-balanced({ranked_all[0].label})",
+            reason=f"pool-balanced({ranked_all[0].label}{skipped_note})",
         )
 
     async def acquire_pacing_slot(
