@@ -1,0 +1,15 @@
+# Test config pointing at the local mock upstream. Not for real use.
+config_version: 1
+server:
+  host: 127.0.0.1
+  port: 28765
+providers:
+  mock:
+    base_url: "http://127.0.0.1:18765"
+    api_key: "test-key"
+    available_models:
+      - "mock-model"
+routes:
+  - pattern: "^claude-"
+    provider: mock
+    model: "mock-model"
