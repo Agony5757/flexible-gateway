@@ -211,8 +211,8 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         body = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "fresh1"}]}
         plan = sched.plan_candidates(prov, body, route)
         # Even though tmy has lower 5h (55% vs main's 100%), draining its expiring finite weekly
-        # quota wins decisively; exhausted ywj (#2) must stay last.
-        self.assertEqual(plan.candidate_indices, [1, 0, 2])
+        # quota wins decisively; exhausted ywj (#2, 5h=0%) is excluded completely.
+        self.assertEqual(plan.candidate_indices, [1, 0])
 
         # Once tmy's weekly quota becomes tight (e.g. 20% left with 5 days to go -> U_w < 1.0),
         # unlimited-weekly main (#0, anchor 1.0) steps in to protect finite weekly quota!
@@ -332,6 +332,158 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(plan_all_low.candidate_indices), 3)
         self.assertIn(plan_all_low.candidate_indices[0], (0, 1, 2))
 
+    def test_pacing_does_not_ping_pong_sticky_key_and_final_hour_tapers_weekly_urgency(self):
+        mono = FakeClock(1000.0)
+        wall = FakeClock(1_800_000_000.0)
+        sched = QuotaScheduler(clock_mono=mono, clock_wall=wall)
+        prov = self._make_provider(prefix_sticky="weak", spread=False)
+        route = RouteConfig(re.compile("^MiniMax"), "minimax", preserve_model=True)
+
+        # Scenario 1: Bound key #2 (tmy) is actively pacing (burn 5x, next_slot +15s),
+        # but still above 5h switch threshold (45% >= 10%). Weak sticky must NOT yield
+        # to another key just to bypass pacing.
+        st_tmy = sched.state_for(prov, prov.api_keys[1])
+        st_ywj = sched.state_for(prov, prov.api_keys[2])
+        st_main = sched.state_for(prov, prov.api_keys[0])
+        sched._update_quota_sample(
+            st_tmy, QuotaInfo(five_hour=WindowQuota(45.0, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 48 * 3600)), wall()
+        )
+        st_tmy.ema_burn_pct_per_sec = 0.05  # heavy burn -> est_wait > 5s
+        st_tmy.next_slot_mono = mono() + 15.0
+        sched._update_quota_sample(
+            st_ywj, QuotaInfo(five_hour=WindowQuota(90.0, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 48 * 3600)), wall()
+        )
+        sched._update_quota_sample(
+            st_main, QuotaInfo(five_hour=WindowQuota(90.0, wall() + 3600, 5.0), weekly=WindowQuota(100.0, wall() + 48 * 3600, unlimited=True)), wall()
+        )
+
+        conv = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "paced session"}]}
+        sched.prefix_cache.record("minimax", extract_prefix_hashes(conv), key_index=1, now=mono(), ttl=3600.0, max_entries=64)
+        plan = sched.plan_candidates(prov, conv, route)
+        self.assertEqual(plan.candidate_indices[0], 1)
+        self.assertEqual(plan.reason, "prefix-weak(key#2)")
+
+        # Scenario 2: Final hour before weekly reset (30 min left): ywj (5h=17%, wk=79%)
+        # and tmy (5h=30%, wk=79%) taper their weekly urgency so ample-5h main (5h=88%,
+        # unlimited weekly) takes over new requests instead of draining 5h dry.
+        sched2 = QuotaScheduler(clock_mono=mono, clock_wall=wall)
+        sched2._update_quota_sample(
+            sched2.state_for(prov, prov.api_keys[0]),
+            QuotaInfo(five_hour=WindowQuota(88.0, wall() + 1800, 5.0), weekly=WindowQuota(100.0, wall() + 1800, unlimited=True)),
+            wall(),
+        )
+        sched2._update_quota_sample(
+            sched2.state_for(prov, prov.api_keys[1]),
+            QuotaInfo(five_hour=WindowQuota(30.0, wall() + 1800, 5.0), weekly=WindowQuota(79.0, wall() + 1800)),
+            wall(),
+        )
+        sched2._update_quota_sample(
+            sched2.state_for(prov, prov.api_keys[2]),
+            QuotaInfo(five_hour=WindowQuota(17.0, wall() + 1800, 5.0), weekly=WindowQuota(79.0, wall() + 1800)),
+            wall(),
+        )
+        fresh = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "final hour fresh"}]}
+        plan2 = sched2.plan_candidates(prov, fresh, route)
+        self.assertEqual(plan2.candidate_indices[0], 0)
+
+        # Scenario 3: Cold start after restart (no ema_burn yet) on a heavily drained key
+        # (5h=12%, 2400s left -> implied burn 0.0056%/s > target 0.0029%/s) immediately paces.
+        sched2._update_quota_sample(
+            sched2.state_for(prov, prov.api_keys[2]),
+            QuotaInfo(five_hour=WindowQuota(12.0, wall() + 2400, 5.0), weekly=WindowQuota(79.0, wall() + 2400)),
+            wall(),
+        )
+        iv, reason = sched2.compute_target_interval(prov, prov.api_keys[2], sched2.state_for(prov, prov.api_keys[2]))
+        self.assertGreater(iv, 0.0)
+        self.assertIn("burn", reason)
+
+        # Scenario 4: Early-window overshoot (20% used in first 30m, 80% remaining)
+        # paces immediately via v_implied even with no prior EMA samples;
+        # on-pace usage (35% used after 2.5h) stays at 0s delay.
+        sched3 = QuotaScheduler(clock_mono=mono, clock_wall=wall)
+        prov3 = self._make_provider(prefix_sticky="weak", spread=False)
+        prov3.scheduling.five_hour_pace_start_used = 10.0
+        prov3.scheduling.five_hour_reserve_percent = 10.0
+        prov3.scheduling.max_delay_seconds = 60.0
+        st_early = sched3.state_for(prov3, prov3.api_keys[1])
+        sched3._update_quota_sample(
+            st_early,
+            QuotaInfo(five_hour=WindowQuota(80.0, wall() + 4.5 * 3600, 5.0)),
+            wall(),
+        )
+        iv_early, _ = sched3.compute_target_interval(prov3, prov3.api_keys[1], st_early)
+        self.assertGreater(iv_early, 0.0)
+
+        st_ok = sched3.state_for(prov3, prov3.api_keys[2])
+        sched3._update_quota_sample(
+            st_ok,
+            QuotaInfo(five_hour=WindowQuota(65.0, wall() + 2.5 * 3600, 5.0)),
+            wall(),
+        )
+        iv_ok, _ = sched3.compute_target_interval(prov3, prov3.api_keys[2], st_ok)
+        self.assertEqual(iv_ok, 0.0)
+
+    async def test_all_5h_exhausted_fails_fast_with_429_without_retrying_upstream(self):
+        prov = self._make_provider(prefix_sticky="weak", spread=False)
+        prov.scheduling.poll_interval_seconds = 60.0
+        prov.scheduling.max_delay_seconds = 45.0
+        cfg = GatewayConfig(
+            providers={"minimax": prov},
+            routes=[RouteConfig(re.compile("^MiniMax"), "minimax", preserve_model=True)],
+        )
+
+        upstream_calls = []
+        poll_state = {"rem5": 0.0}
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            upstream_calls.append(request.headers.get("x-api-key"))
+            return httpx.Response(200, json={
+                "type": "message",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            })
+
+        mono = FakeClock(1000.0)
+        wall = FakeClock(1_800_000_000.0)
+
+        async def fake_usage(client, provider, entry, index, timeout):
+            q = QuotaInfo(
+                five_hour=WindowQuota(poll_state["rem5"], wall() + 1800.0, 5.0),
+                weekly=WindowQuota(80.0, wall() + 3 * 86400.0, unlimited=(index == 0)),
+            )
+            return UsageResult(provider.name, f"key #{index + 1}", "mock", True, quota=q, index=index)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as proxy_client:
+            with patch("flexgate.server.httpx.AsyncClient", return_value=proxy_client):
+                app = create_app(cfg)
+            app.state.client = proxy_client
+            app.state.config = cfg
+            app.state.scheduler = QuotaScheduler(clock_mono=mono, clock_wall=wall, usage_fetcher=fake_usage)
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+                # All 3 keys at 5h=0% -> fail fast with HTTP 429, ZERO upstream calls, ZERO pacing sleep
+                r1 = await client.post("/v1/messages", json={
+                    "model": "MiniMax-M4",
+                    "messages": [{"role": "user", "content": "hi"}],
+                })
+                self.assertEqual(r1.status_code, 429)
+                body1 = r1.json()
+                self.assertEqual(body1["error"]["type"], "rate_limit_error")
+                self.assertIn("quota exhausted", body1["error"]["message"])
+                self.assertIn("30m", body1["error"]["message"])
+                self.assertEqual(upstream_calls, [])
+
+                # After window reset passes, scheduler re-checks and resumes serving immediately
+                poll_state["rem5"] = 100.0
+                wall.advance(1805.0)
+                mono.advance(1805.0)
+                r2 = await client.post("/v1/messages", json={
+                    "model": "MiniMax-M4",
+                    "messages": [{"role": "user", "content": "after reset"}],
+                })
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(len(upstream_calls), 1)
+
     def test_spread_new_requests_and_inflight_concurrency(self):
         mono = FakeClock(1000.0)
         wall = FakeClock(1_800_000_000.0)
@@ -390,9 +542,20 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(interval, 12.0)
         self.assertIn("burn", reason)
 
-        # First acquire reserves next_slot without blocking (slot was free); second must delay
-        slept1, disc1 = await sched.acquire_pacing_slot(prov, entry, 1)
-        self.assertEqual(slept1, 0.0)
+        # First acquire applies pacing directly BEFORE the request (no free 0s first shot),
+        # and caps wait time at max_delay_seconds.
+        orig_sleep = asyncio.sleep
+        recorded_sleeps = []
+
+        async def fake_sleep(dt):
+            recorded_sleeps.append(dt)
+            mono.advance(dt)
+            await orig_sleep(0)
+
+        with patch("flexgate.scheduler.asyncio.sleep", side_effect=fake_sleep):
+            slept1, disc1 = await sched.acquire_pacing_slot(prov, entry, 1)
+        self.assertGreater(slept1, 0.0)
+        self.assertLessEqual(slept1, 12.0)
         self.assertFalse(disc1)
 
         # Verify client disconnect aborts pacing and releases reserved slot

@@ -206,6 +206,15 @@ async def handle_request(
         assert scheduler is not None
         await scheduler.ensure_quotas(client, provider)
         plan = scheduler.plan_candidates(provider, body_json, route)
+        if not plan.candidate_indices:
+            pairs = [(provider, k) for k in keys]
+            if scheduler.should_recheck_exhausted(pairs):
+                await scheduler.ensure_quotas(client, provider, force_sync=True)
+                plan = scheduler.plan_candidates(provider, body_json, route)
+        if not plan.candidate_indices:
+            msg = scheduler.exhaustion_message(f"Provider '{provider.name}'", [(provider, k) for k in keys])
+            logger.warning("%s — failing fast with HTTP 429", msg)
+            return _error_json("rate_limit_error", msg, 429)
         candidate_indices = plan.candidate_indices
         logger.info(
             "Provider %s: dispatch plan %s -> order %s",
@@ -213,10 +222,12 @@ async def handle_request(
             plan.reason,
             [f"#{i + 1}" + (f"[{keys[i].note}]" if keys[i].note else "") for i in candidate_indices],
         )
+        pacing_budget: float | None = provider.scheduling.max_delay_seconds if provider.scheduling else None
     else:
         plan = None
         start = route.key_index % n
         candidate_indices = [(start + step) % n for step in range(n)]
+        pacing_budget = None
 
     last_error: JSONResponse | None = None
     for step, index in enumerate(candidate_indices):
@@ -229,7 +240,11 @@ async def handle_request(
             )
 
         if use_scheduler and scheduler is not None:
-            _, disconnected = await scheduler.acquire_pacing_slot(provider, entry, index, request=request)
+            slept, disconnected = await scheduler.acquire_pacing_slot(
+                provider, entry, index, request=request, max_budget=pacing_budget,
+            )
+            if pacing_budget is not None:
+                pacing_budget = max(0.0, pacing_budget - slept)
             if disconnected:
                 logger.info("Client disconnected while pacing %s key #%d", provider.name, index + 1)
                 return _error_json("api_error", "Client disconnected while waiting for pacing slot", 499)
@@ -329,6 +344,24 @@ async def handle_pool_request(
         wire="anthropic",
         prefer_multimodal_models=MULTIMODAL_MODELS if has_images else None,
     )
+    if not plan.candidates:
+        all_pairs = [(p, k) for p, _, _ in targets for k in p.api_keys]
+        if scheduler.should_recheck_exhausted(all_pairs):
+            await scheduler.ensure_pool_quotas(client, targets, sched_cfg, force_sync=True)
+            plan = scheduler.plan_pool_candidates(
+                scope,
+                targets,
+                body_json,
+                sched_cfg,
+                wire="anthropic",
+                prefer_multimodal_models=MULTIMODAL_MODELS if has_images else None,
+            )
+    if not plan.candidates:
+        all_pairs = [(p, k) for p, _, _ in targets for k in p.api_keys]
+        msg = scheduler.exhaustion_message(f"Pool '{route.pattern.pattern}'", all_pairs)
+        logger.warning("%s — failing fast with HTTP 429", msg)
+        return _error_json("rate_limit_error", msg, 429)
+
     logger.info(
         "Pool %s: dispatch plan %s -> order %s",
         route.pattern.pattern,
@@ -338,6 +371,7 @@ async def handle_pool_request(
 
     is_stream = body_json.get("stream", False)
     last_error: JSONResponse | None = None
+    pacing_budget = sched_cfg.max_delay_seconds
 
     for step, cand in enumerate(plan.candidates):
         provider = cand.provider
@@ -348,9 +382,10 @@ async def handle_pool_request(
                 route.pattern.pattern, cand.label, _mask_key(entry.key),
             )
 
-        _, disconnected = await scheduler.acquire_pacing_slot(
-            provider, entry, cand.key_index, request=request, sched_cfg=sched_cfg,
+        slept, disconnected = await scheduler.acquire_pacing_slot(
+            provider, entry, cand.key_index, request=request, sched_cfg=sched_cfg, max_budget=pacing_budget,
         )
+        pacing_budget = max(0.0, pacing_budget - slept)
         if disconnected:
             logger.info("Client disconnected while pacing pool target %s", cand.label)
             return _error_json("api_error", "Client disconnected while waiting for pacing slot", 499)
