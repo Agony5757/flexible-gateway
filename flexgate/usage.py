@@ -32,14 +32,21 @@ queries it with the provider's own API key:
               currency. A balance is not a windowed quota, so there are
               no 5h/weekly windows; the total per currency is normalized
               into ``QuotaInfo.balance`` and shown in the unified summary)
+* OpenAI    → GET {base}/organization/costs and /organization/spend_limit
+              (official organization endpoints, authenticated by the key
+              entry's optional Admin API ``admin_key``; reports organization
+              month-to-date costs and remaining monthly hard spend limit.
+              The inference key itself is never sent to these endpoints)
 * anything else (e.g. Xiaomi MiMo, which has no key-based usage API)
-            → minimal chat probe: POST /v1/messages with input "hi" and
-              max_tokens=128 to verify the key can still serve requests
+            → minimal probe using the provider's wire protocol: input "hi",
+              max_tokens=128 for Anthropic Messages or max_output_tokens=128
+              for OpenAI Responses, verifying the key can serve requests
 
 Alongside the human-readable ``lines``, every adapter fills a normalized
 ``QuotaInfo`` (plan name + 5-hour/weekly ``WindowQuota`` with remaining
-percent, used/total text and reset epoch, plus a ``balance`` text for
-prepaid credit) so the CLI can render one unified summary and ``--json``
+percent, used/total text and reset epoch, plus ``balance`` for prepaid credit
+and ``summary`` for non-windowed provider data) so the CLI can render one
+unified summary and ``--json``
 consumers get structured fields. Data a platform did not report
 (the "?" cases) stays None: an unknown balance is displayed as 0% and an
 unknown reset time means no countdown is active.
@@ -58,11 +65,16 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
-from urllib.parse import urlparse
+from datetime import datetime, timezone
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
+from flexgate.upstream_proxy import (
+    close_upstream_proxy_clients,
+    get_upstream_client,
+    selected_upstream_proxy,
+)
 from flexgate.config import (
     FLEXGATE_HOME,
     ApiKey,
@@ -109,6 +121,9 @@ class QuotaInfo:
     # credit, not a windowed quota; shown in the unified summary next to the
     # key instead of the method name.
     balance: str | None = None
+    # Short provider-specific summary for non-windowed data, such as OpenAI's
+    # organization month-to-date spend and remaining hard spend limit.
+    summary: str | None = None
 
 
 @dataclass
@@ -544,6 +559,76 @@ async def _usage_deepseek(
     return lines or ["no balance data"], quota, None
 
 
+def _openai_month_start(now: float | None = None) -> int:
+    current = datetime.now(timezone.utc) if now is None else datetime.fromtimestamp(now, timezone.utc)
+    return int(datetime(current.year, current.month, 1, tzinfo=timezone.utc).timestamp())
+
+
+async def _usage_openai(
+    client: httpx.AsyncClient, provider: ProviderConfig, entry: ApiKey, timeout: float
+) -> tuple[list[str], QuotaInfo | None, str | None]:
+    base = provider.base_url.rstrip("/")
+    if not base.endswith("/v1"):
+        base = f"{_origin(provider.base_url)}/v1"
+    headers = {"Authorization": f"Bearer {entry.admin_key}", "Accept": "application/json"}
+    now = time.time()
+    query = urlencode({
+        "start_time": _openai_month_start(now),
+        "end_time": int(now) + 1,
+        "bucket_width": "1d",
+        "limit": 31,
+    })
+    data, err = await _get_json(client, f"{base}/organization/costs?{query}", headers, timeout)
+    if err:
+        return [], None, err
+
+    spend: dict[str, float] = {}
+    for bucket in data.get("data", []):
+        if not isinstance(bucket, dict):
+            continue
+        for result in bucket.get("results", []):
+            if not isinstance(result, dict):
+                continue
+            amount = result.get("amount") or {}
+            try:
+                value = float(amount.get("value"))
+            except (TypeError, ValueError):
+                continue
+            currency = str(amount.get("currency") or "USD").upper()
+            spend[currency] = spend.get(currency, 0.0) + value
+
+    limit_data, limit_err = await _get_json(client, f"{base}/organization/spend_limit", headers, timeout)
+    limit_currency = str((limit_data or {}).get("currency") or "USD").upper()
+    currencies = sorted(set(spend) | ({limit_currency} if limit_data else set()))
+    if not currencies:
+        currencies = ["USD"]
+    spend_text = " · ".join(f"{spend.get(currency, 0.0):.2f} {currency}" for currency in currencies)
+    lines = [f"organization month-to-date spend: {spend_text}"]
+    summary = [f"org monthly spend {spend_text}"]
+    quota = QuotaInfo()
+
+    if limit_data:
+        try:
+            limit_value = float(limit_data.get("threshold_amount")) / 100.0
+        except (TypeError, ValueError):
+            limit_value = None
+        if limit_value is not None:
+            enforcement = (limit_data.get("enforcement") or {}).get("status")
+            suffix = f" ({enforcement})" if enforcement else ""
+            lines.append(f"monthly hard spend limit: {limit_value:.2f} {limit_currency}{suffix}")
+            remaining = max(0.0, limit_value - spend.get(limit_currency, 0.0))
+            lines.append(f"remaining before hard limit: {remaining:.2f} {limit_currency}")
+            summary.append(f"hard-limit remaining {remaining:.2f} {limit_currency}")
+    elif limit_err and limit_err.startswith("HTTP 404"):
+        lines.append("no organization hard spend limit configured")
+        summary.append("no hard spend limit")
+    elif limit_err:
+        lines.append(f"organization hard spend limit unavailable: {limit_err}")
+
+    quota.summary = " · ".join(summary)
+    return lines, quota, None
+
+
 async def _usage_kimi(
     client: httpx.AsyncClient, provider: ProviderConfig, entry: ApiKey, timeout: float
 ) -> tuple[list[str], QuotaInfo | None, str | None]:
@@ -610,6 +695,7 @@ _ADAPTERS = [
     ("api.kimi.com", _usage_kimi, "Kimi Code usages API (unofficial)"),
     ("llm.ustc.edu.cn", _usage_litellm, "LiteLLM /key/info"),
     ("api.deepseek.com", _usage_deepseek, "DeepSeek balance API"),
+    ("api.openai.com", _usage_openai, "OpenAI organization costs API (Admin key)"),
 ]
 
 # GLM coding plans: z.ai and zhipu (bigmodel.cn) share one account system —
@@ -627,10 +713,14 @@ def _find_adapter(base_url: str, entry: ApiKey):
     with organization/project set is a *team* key and gets the team quota
     endpoint (?type=2 plus bigmodel-* headers); otherwise it is a personal
     coding-plan key and gets the personal quota endpoint, which both
-    endpoints serve.
+    endpoints serve. OpenAI entries select the organization adapter only when
+    an Admin API ``admin_key`` is configured; regular keys use the Responses
+    availability probe directly.
     """
     for marker, adapter, label in _ADAPTERS:
         if marker in base_url:
+            if adapter is _usage_openai and not entry.admin_key:
+                return None, None
             return adapter, label
     for marker, platform in _GLM_MARKERS:
         if marker in base_url:
@@ -704,19 +794,34 @@ def duplicate_providers(config: GatewayConfig) -> dict[str, list[str]]:
 async def _probe_chat(
     client: httpx.AsyncClient, provider: ProviderConfig, key: str, timeout: float
 ) -> tuple[list[str], str | None]:
-    """Minimal availability probe: input "hi", max_tokens=128."""
+    """Minimal availability probe using the provider's configured wire protocol."""
+    client = await get_upstream_client(client, provider)
     model = provider.default_model or "claude-haiku-4-5"
-    url = f"{provider.base_url}/v1/messages"
-    headers = {
-        "content-type": "application/json",
-        "x-api-key": key,
-        "anthropic-version": "2023-06-01",
-    }
-    body = {
-        "model": model,
-        "max_tokens": _PROBE_MAX_TOKENS,
-        "messages": [{"role": "user", "content": _PROBE_INPUT}],
-    }
+    if provider.wire == "responses":
+        url = f"{provider.base_url}/responses"
+        headers = {
+            "content-type": "application/json",
+            "authorization": f"Bearer {key}",
+        }
+        body = {
+            "model": model,
+            "input": _PROBE_INPUT,
+            "max_output_tokens": _PROBE_MAX_TOKENS,
+            "store": False,
+            "stream": False,
+        }
+    else:
+        url = f"{provider.base_url}/v1/messages"
+        headers = {
+            "content-type": "application/json",
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+        }
+        body = {
+            "model": model,
+            "max_tokens": _PROBE_MAX_TOKENS,
+            "messages": [{"role": "user", "content": _PROBE_INPUT}],
+        }
     try:
         resp = await client.post(url, headers=headers, json=body, timeout=timeout)
     except httpx.TimeoutException:
@@ -754,10 +859,14 @@ async def check_key_usage(
     if is_placeholder_key(key):
         return UsageResult(provider.name, label, "-", False, ["api_key looks like a placeholder"], **meta)
 
+    client = await get_upstream_client(client, provider)
+    proxy_url = selected_upstream_proxy(provider)
     if any(marker in provider.base_url for marker in _PROBE_ONLY_MARKERS):
         adapter, method = None, None
     else:
         adapter, method = _find_adapter(provider.base_url, entry)
+    if proxy_url and method:
+        method = f"{method} via {proxy_url}"
 
     if adapter is not None:
         lines, quota, err = await adapter(client, provider, entry, timeout)
@@ -779,7 +888,12 @@ async def check_key_usage(
         return UsageResult(provider.name, label, method, False, [note + probe_err], **meta)
 
     lines, err = await _probe_chat(client, provider, key, timeout)
-    method = f'minimal chat probe ("{_PROBE_INPUT}", max_tokens={_PROBE_MAX_TOKENS})'
+    if provider.wire == "responses":
+        method = f'minimal responses probe ("{_PROBE_INPUT}", max_output_tokens={_PROBE_MAX_TOKENS})'
+    else:
+        method = f'minimal chat probe ("{_PROBE_INPUT}", max_tokens={_PROBE_MAX_TOKENS})'
+    if proxy_url:
+        method = f"{method} via {proxy_url}"
     if err is None:
         return UsageResult(provider.name, label, method, True, lines, **meta)
     return UsageResult(provider.name, label, method, False, [err], **meta)
@@ -860,7 +974,10 @@ async def check_all_usage(
                 entry = provider.api_keys[index]
                 tasks.append(_check_key_cached(client, provider, entry, index, timeout, view, cache))
                 refs.append((name, index))
-        done = await asyncio.gather(*tasks)
+        try:
+            done = await asyncio.gather(*tasks)
+        finally:
+            await close_upstream_proxy_clients()
     changed = False
     for (name, index), (result, touched) in zip(refs, done):
         results[name].append(result)
@@ -920,6 +1037,7 @@ def result_to_dict(result: UsageResult, *, verbose: bool = False, now: float | N
         "adapter_error": result.adapter_error,
         "plan": quota.plan if quota else None,
         "balance": quota.balance if quota else None,
+        "summary": quota.summary if quota else None,
         "five_hour": window(quota.five_hour) if quota else None,
         "weekly": window(quota.weekly) if quota else None,
     }

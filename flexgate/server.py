@@ -25,6 +25,7 @@ from flexgate.responses import (
 )
 from flexgate.router import NoRouteMatchError, resolve, resolve_pool_targets
 from flexgate.scheduler import QuotaScheduler
+from flexgate.upstream_proxy import close_upstream_proxy_clients
 
 logger = logging.getLogger("flexgate")
 
@@ -254,6 +255,7 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
             yield
         finally:
             watcher.cancel()
+        await close_upstream_proxy_clients()
         await client.aclose()
 
     app = Starlette(routes=routes, lifespan=lifespan)

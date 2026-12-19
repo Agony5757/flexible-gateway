@@ -79,6 +79,36 @@ class ModelPassthroughTests(unittest.TestCase):
         self.assertTrue(_model_supports_multimodal("glm-5.3-flash"))
         self.assertFalse(_model_supports_multimodal("glm-5.3"))
 
+    def test_multimodal_allowlist_is_case_insensitive(self):
+        # MiniMax lists the model as "DeepSeek-Flash"; the official API answers
+        # to "deepseek-flash". Both spellings must keep images.
+        for model in ("deepseek-flash", "DeepSeek-Flash", "DEEPSEEK-FLASH"):
+            with self.subTest(model=model):
+                self.assertTrue(_model_supports_multimodal(model))
+        self.assertFalse(_model_supports_multimodal("deepseek-v4-pro"))
+
+    def test_available_models_match_is_case_insensitive(self):
+        prov = ProviderConfig(
+            "minimax",
+            "https://api.minimaxi.com/anthropic",
+            [ApiKey("sk-real-key-1234567890")],
+            available_models=["MiniMax-M4", "deepseek-flash"],
+        )
+        cfg = GatewayConfig(
+            providers={"minimax": prov},
+            # Route patterns stay case-sensitive; (?i) opts this one in.
+            routes=[RouteConfig(re.compile("(?i)^deepseek"), "minimax", model=None)],
+        )
+        # Incoming casing differs from the configured entry: the provider's
+        # spelling wins instead of silently falling back to available_models[0].
+        _, model1, _, _ = resolve(cfg, "DeepSeek-Flash")
+        self.assertEqual(model1, "deepseek-flash")
+        _, model2, _, _ = resolve(cfg, "deepseek-flash")
+        self.assertEqual(model2, "deepseek-flash")
+        # Unknown name still falls back to the first available model.
+        _, model3, _, _ = resolve(cfg, "deepseek-v4-pro")
+        self.assertEqual(model3, "MiniMax-M4")
+
     def test_five_level_effort_mapping_per_model(self):
         # 3-tier models (low / high / max): medium -> high, xhigh -> max
         for model in ("k3.1-pro", "glm-5.4", "deepseek-flash"):
@@ -708,7 +738,7 @@ class ConfigUsageAndEditHelpersTests(unittest.IsolatedAsyncioTestCase):
     def test_config_roundtrip_migration_and_edit_helpers(self):
         migrated, applied = migrate_data({"config_version": 5, "providers": {}, "routes": []})
         self.assertEqual(migrated["config_version"], CURRENT_CONFIG_VERSION)
-        self.assertEqual(len(applied), 2)
+        self.assertEqual(len(applied), 4)
 
         cfg = GatewayConfig(
             providers={
@@ -718,6 +748,7 @@ class ConfigUsageAndEditHelpersTests(unittest.IsolatedAsyncioTestCase):
                     [ApiKey("sk-real-key-1111", note="main", unlimited_weekly=True, five_hour_weight=0.25)],
                     available_models=["MiniMax-M4", "MiniMax-M3.1-Flash"],
                     scheduling=SchedulingConfig(enabled=True, prefix_sticky="weak", max_delay_seconds=25.0),
+                    use_proxy=True,
                 )
             },
             routes=[RouteConfig(re.compile("^MiniMax"), "minimax", preserve_model=True)],
@@ -732,6 +763,7 @@ class ConfigUsageAndEditHelpersTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(loaded.providers["minimax"].scheduling.max_delay_seconds, 25.0)
         self.assertTrue(loaded.providers["minimax"].api_keys[0].unlimited_weekly)
         self.assertEqual(loaded.providers["minimax"].api_keys[0].five_hour_weight, 0.25)
+        self.assertTrue(loaded.providers["minimax"].use_proxy)
 
         sched = loaded.providers["minimax"].scheduling
         ok, _ = _apply_scheduling_field(sched, "max_delay_seconds", "15")

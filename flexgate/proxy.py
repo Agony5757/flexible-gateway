@@ -8,6 +8,7 @@ import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 from flexgate.config import ProviderConfig, RouteConfig, SchedulingConfig
+from flexgate.upstream_proxy import get_upstream_client
 from flexgate.scheduler import (
     PoolCandidate,
     QuotaScheduler,
@@ -32,6 +33,10 @@ MULTIMODAL_MODELS = {
     "glm-5.3-flash",
     "glm-4.6v",
 }
+# Upstreams differ in how they spell the same model (MiniMax lists DeepSeek as
+# "DeepSeek-Flash", the official API answers to "deepseek-flash"), so every
+# capability lookup goes through this casefolded view.
+MULTIMODAL_MODELS_CASEFOLDED = frozenset(m.casefold() for m in MULTIMODAL_MODELS)
 _IMAGE_NOT_SUPPORTED_NOTE = "[flexgate] image message is not handled because multimodal is not supported by the current model"
 
 EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
@@ -105,7 +110,7 @@ def _mask_key(key: str) -> str:
 
 
 def _model_supports_multimodal(model: str) -> bool:
-    return model in MULTIMODAL_MODELS
+    return model.casefold() in MULTIMODAL_MODELS_CASEFOLDED
 
 
 def _has_image_content(body_json: dict) -> bool:
@@ -196,6 +201,7 @@ async def handle_request(
 
     keys = provider.api_keys
     n = len(keys)
+    client = await get_upstream_client(client, provider)
     use_scheduler = (
         scheduler is not None
         and provider.scheduling is not None
@@ -342,7 +348,7 @@ async def handle_pool_request(
         body_json,
         sched_cfg,
         wire="anthropic",
-        prefer_multimodal_models=MULTIMODAL_MODELS if has_images else None,
+        prefer_multimodal_models=MULTIMODAL_MODELS_CASEFOLDED if has_images else None,
     )
     if not plan.candidates:
         all_pairs = [(p, k) for p, _, _ in targets for k in p.api_keys]
@@ -354,7 +360,7 @@ async def handle_pool_request(
                 body_json,
                 sched_cfg,
                 wire="anthropic",
-                prefer_multimodal_models=MULTIMODAL_MODELS if has_images else None,
+                prefer_multimodal_models=MULTIMODAL_MODELS_CASEFOLDED if has_images else None,
             )
     if not plan.candidates:
         all_pairs = [(p, k) for p, _, _ in targets for k in p.api_keys]
@@ -376,6 +382,7 @@ async def handle_pool_request(
     for step, cand in enumerate(plan.candidates):
         provider = cand.provider
         entry = cand.entry
+        upstream_client = await get_upstream_client(client, provider)
         if step > 0:
             logger.warning(
                 "Pool %s: falling back to %s (%s)",
@@ -418,7 +425,7 @@ async def handle_pool_request(
                 return _on_done
 
             resp, retryable = await _stream_proxy(
-                client, url, headers, payload, provider.name, on_stream_done=_make_done(cand),
+                upstream_client, url, headers, payload, provider.name, on_stream_done=_make_done(cand),
             )
             if not retryable:
                 if not isinstance(resp, StreamingResponse):
@@ -433,7 +440,7 @@ async def handle_pool_request(
         else:
             try:
                 resp, retryable, usage_obs = await _regular_proxy(
-                    client, url, headers, payload, provider.name, strip_images,
+                    upstream_client, url, headers, payload, provider.name, strip_images,
                 )
             finally:
                 scheduler.mark_inflight_end(provider, entry)

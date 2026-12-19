@@ -21,8 +21,9 @@
 | GLM 团队版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit?type=2`，带 `bigmodel-organization`/`bigmodel-project` 头（取自 key 条目的 `organization`/`project` 字段） | 同一 monitor 接口的团队版变体，返回 5 小时/每周窗口的积分用量（绝对值 + 百分比 + 重置时间）；另查 `querySubscribeDetail` 显示套餐名与有效期。**两个端点都响应**；key 条目未配 `organization`/`project` 时按个人版 key 处理 |
 | USTC（api.llm.ustc.edu.cn，LiteLLM） | `GET /key/info`（Bearer 认证） | LiteLLM proxy 自带的 key 信息接口，返回 spend / max_budget / 限速等 |
 | DeepSeek（api.deepseek.com） | `GET /user/balance`（Bearer 认证） | 官方文档接口，返回预付费账户余额（总额 = 充值余额 + 未过期赠金，按 CNY/USD 分别列出）；查询本身不消耗余额。余额不属于窗口配额，统一摘要在 key 旁直接显示总额（如 `balance 489.61 CNY`），充值/赠金明细见 `--verbose` |
+| OpenAI（api.openai.com） | `GET /v1/organization/costs` + `GET /v1/organization/spend_limit`（Bearer 认证，使用 key 条目可选的 `admin_key`） | 官方组织管理接口，显示本月至今的组织消费、月度硬性消费上限及距离上限的剩余量。普通推理 key 与 Admin API key 分开保存；`admin_key` 只用于查询，不参与推理。未配置时退化为原生 Responses probe。OpenAI 普通推理 API 不直接暴露预付费账户余额，因此这里显示的是组织消费/上限信息 |
 | 小米 MiMo（token-plan-cn.xiaomimimo.com） | **无 key 可用的官方接口**（控制台内部接口需要浏览器 cookie，不采用） | 退化为 minimal probe |
-| 其他/未知平台 | minimal chat probe | 发一条输入 `"hi"`、`max_tokens=128` 的最小 `/v1/messages` 请求，验证 key 是否还能正常服务（会消耗极少量额度） |
+| 其他/未知平台 | minimal probe | anthropic wire 发一条输入 `"hi"`、`max_tokens=128` 的 `/v1/messages` 请求；`wire: responses` 发对应的 `/responses` 请求（`max_output_tokens=128`），验证 key 是否还能正常服务（会消耗极少量额度） |
 
 如果某平台的专用接口调用失败，flexgate 会自动退化为 minimal probe 再试
 一次。
@@ -73,7 +74,8 @@ Usage (timeout 15s per key)
   - `hours`：`52.1h`
   - `minutes`：`3125m`
 - 无窗口配额的 key 只显示一行文本：probe / 缓存失败 / LiteLLM 显示方法
-  或错误摘要；余额型平台（DeepSeek）显示 `balance 489.61 CNY`。
+  或错误摘要；余额型平台（DeepSeek）显示 `balance 489.61 CNY`；OpenAI 显示
+  `org monthly spend … USD · hard-limit remaining … USD`（有硬性上限时）。
 
 ### "?" 值的语义
 
@@ -156,7 +158,8 @@ Usage (timeout 15s per key)
   `remaining_seconds`/`reset_at` 为 `null`。
 - `used_percent` 恒等于 `100 − remaining_percent`，两个方向都不用再猜。
 - DeepSeek 的余额在顶层 `balance` 字段（如 `"487.77 CNY"`，多币种以
-  ` · ` 连接）。
+  ` · ` 连接）。OpenAI 的组织本月消费/硬性上限剩余量在顶层 `summary`
+  字段；它不表示预付费账户余额，`balance` 仍为 `null`。
 - 平台额外信息保留在 `window_hours`（如 5.0）和 `used`（已用/总量文本，
   如 `"264/35000 credits"` 或 `"37/100"`）。
 - key 一律掩码显示，永不输出明文。

@@ -1042,6 +1042,12 @@ class QuotaScheduler:
             else None
         )
 
+        mm_models = (
+            {m.casefold() for m in prefer_multimodal_models}
+            if prefer_multimodal_models is not None
+            else None
+        )
+
         scored: list[tuple[bool, bool, bool, int, float, float, int, PoolCandidate]] = []
         by_binding: dict[tuple[str, str, int], tuple[bool, bool, bool, int, float, float, PoolCandidate]] = {}
         for pos, cand in enumerate(all_candidates):
@@ -1052,8 +1058,8 @@ class QuotaScheduler:
             exhausted = self._is_quota_exhausted(cand.entry, state)
             low_5h = avail and self._is_below_switch_threshold(state, sched_cfg)
             mm_bonus = 1.0
-            if prefer_multimodal_models is not None:
-                mm_bonus = 1.25 if cand.model in prefer_multimodal_models else 0.75
+            if mm_models is not None:
+                mm_bonus = 1.25 if cand.model.casefold() in mm_models else 0.75
             score = base_score * cand.weight * mm_bonus
             scored.append((avail, low_5h, exhausted, inflight, score, est_wait, pos, cand))
             by_binding[cand.binding] = (avail, low_5h, exhausted, inflight, score, est_wait, cand)

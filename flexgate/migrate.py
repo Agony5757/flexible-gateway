@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-CURRENT_CONFIG_VERSION = 7
+CURRENT_CONFIG_VERSION = 9
 
 # ── per-step migration rules ──────────────────────────────────────
 # Each rule takes the raw config dict at version N and returns it upgraded
@@ -113,6 +113,25 @@ def _migrate_6_to_7(data: dict) -> dict:
     return data
 
 
+def _migrate_7_to_8(data: dict) -> dict:
+    """Add the optional per-key OpenAI `admin_key` used for organization usage.
+
+    Existing keys keep their previous behavior: without an Admin API key,
+    OpenAI providers use a Responses availability probe instead of organization
+    cost and hard-spend-limit queries.
+    """
+    return data
+
+
+def _migrate_8_to_9(data: dict) -> dict:
+    """Add optional per-provider `use_proxy` automatic local proxy detection.
+
+    Existing providers default to false and retain their direct-connection
+    behavior. Enabled providers detect a working proxy for requests and probes.
+    """
+    return data
+
+
 # version N → rule upgrading N to N+1
 MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     0: _migrate_0_to_1,
@@ -122,6 +141,8 @@ MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     4: _migrate_4_to_5,
     5: _migrate_5_to_6,
     6: _migrate_6_to_7,
+    7: _migrate_7_to_8,
+    8: _migrate_8_to_9,
 }
 
 

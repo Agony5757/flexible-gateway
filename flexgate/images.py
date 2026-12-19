@@ -29,6 +29,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from flexgate.config import GatewayConfig, ProviderConfig
+from flexgate.upstream_proxy import get_upstream_client
 from flexgate.fallback import error_json
 
 logger = logging.getLogger("flexgate.images")
@@ -153,6 +154,7 @@ async def images_generate(request: Request) -> JSONResponse:
         "Content-Type": "application/json",
     }
 
+    client = await get_upstream_client(client, provider)
     try:
         resp = await client.post(url, headers=headers, json=payload)
     except httpx.ConnectError as exc:

@@ -42,8 +42,56 @@ class DispatchTranslationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["max_tokens"] for r in sent], [65536, 2048])
             self.assertEqual([r["output_config"]["effort"] for r in sent], ["low", "low"])
 
+    async def test_openai_native_responses_falls_back_to_second_key(self):
+        route = RouteConfig(re.compile("^gpt-"), "openai", preserve_model=True)
+        provider = ProviderConfig(
+            "openai",
+            "https://api.openai.com/v1",
+            [
+                ApiKey("sk-first-key-1111"),
+                ApiKey("sk-second-key-2222", admin_key="sk-admin-not-for-inference"),
+            ],
+            available_models=["gpt-6.3-astra"],
+            wire="responses",
+        )
+        cfg = GatewayConfig(providers={"openai": provider}, routes=[route])
+        attempts = []
+
+        def upstream(request):
+            attempts.append(request)
+            if len(attempts) == 1:
+                return httpx.Response(429, json={"error": {"message": "rate limited"}})
+            return httpx.Response(200, json={
+                "id": "resp_1",
+                "object": "response",
+                "status": "completed",
+                "model": "gpt-6.2-sol",
+                "output": [],
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as proxy:
+            with patch("flexgate.server.httpx.AsyncClient", return_value=proxy):
+                app = create_app(cfg)
+            app.state.client, app.state.config = proxy, cfg
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://local") as client:
+                res = await client.post("/v1/responses", json={
+                    "model": "gpt-6.2-sol", "input": "test",
+                })
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["id"], "resp_1")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0].headers["authorization"], "Bearer sk-first-key-1111")
+        self.assertEqual(attempts[1].headers["authorization"], "Bearer sk-second-key-2222")
+        self.assertTrue(all(r.url.path == "/v1/responses" for r in attempts))
+        self.assertTrue(all(json.loads(r.content)["model"] == "gpt-6.2-sol" for r in attempts))
+        self.assertEqual(route.key_index, 1)
+
     def test_defaults_are_model_specific(self):
-        for model, limit in [("MiniMax-M4", 65536), ("glm-5.4", 32768),
+        for model, limit in [("MiniMax-M4", 65536), ("deepseek-flash", 65536),
+                             ("DeepSeek-Flash", 65536),
+                             ("glm-5.4", 32768),
                              ("glm-5.3", 32768), ("glm-5.3-flash", 32768),
                              ("MiniMax-M3.1-Flash", 8192), ("other", 8192)]:
             with self.subTest(model=model):
@@ -55,6 +103,24 @@ class DispatchTranslationTests(unittest.IsolatedAsyncioTestCase):
                 "model": model, "input": "test", "reasoning": {"effort": "xhigh"},
             })
             self.assertNotIn("output_config", req)
+
+    def test_deepseek_flash_forwards_reasoning_effort(self):
+        # DeepSeek-Flash is served by MiniMax and by the official DeepSeek API;
+        # both accept output_config.effort, in either spelling of the name.
+        for model in ("deepseek-flash", "DeepSeek-Flash"):
+            for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+                with self.subTest(model=model, effort=effort):
+                    req, _ = responses_request_to_anthropic({
+                        "model": model, "input": "test", "reasoning": {"effort": effort},
+                    })
+                    self.assertEqual(
+                        req["output_config"]["effort"],
+                        "low" if effort == "minimal" else effort,
+                    )
+        with self.assertRaises(TranslationError):
+            responses_request_to_anthropic({
+                "model": "deepseek-flash", "input": "test", "reasoning": {"effort": "none"},
+            })
 
     def test_caller_controls(self):
         for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):

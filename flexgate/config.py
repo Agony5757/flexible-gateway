@@ -42,6 +42,10 @@ class ApiKey:
     system); the usage check passes them as the bigmodel-organization/
     bigmodel-project headers of the team quota query.
 
+    ``admin_key`` is an optional OpenAI Admin API key used only for the
+    organization costs and hard-spend-limit queries. It is never used for
+    inference; without it OpenAI usage checks fall back to a Responses probe.
+
     ``unlimited_weekly`` overrides whether the key has an unbounded weekly
     quota (MiniMax also auto-detects ``current_weekly_status == 3``).
     ``five_hour_weight`` records relative 5h capacity (e.g. 0.25 for a key
@@ -53,6 +57,7 @@ class ApiKey:
     project: str = ""
     unlimited_weekly: bool | None = None
     five_hour_weight: float = 1.0
+    admin_key: str = ""
 
 
 PREFIX_STICKY_MODES = ("off", "weak", "strict")
@@ -79,8 +84,9 @@ class SchedulingConfig:
 # Upstream wire protocols. "anthropic" (default) speaks Anthropic Messages
 # (`{base_url}/v1/messages`, x-api-key auth) — the Claude Code path. "responses"
 # speaks the OpenAI Responses API (`{base_url}/responses`, Bearer auth) —
-# what Codex CLI requires; upstreams such as GLM (api.z.ai/api/v1) and Kimi
-# (api.kimi.com/coding/v1) expose Responses-compatible endpoints. A
+# what Codex CLI requires; upstreams such as OpenAI (api.openai.com/v1), GLM
+# (api.z.ai/api/v1) and Kimi (api.kimi.com/coding/v1) expose Responses-compatible
+# endpoints. A
 # POST /v1/responses request routed to an anthropic-wire provider is
 # translated by flexgate.responses, so every provider can serve Codex CLI.
 WIRES = ("anthropic", "responses")
@@ -94,6 +100,7 @@ class ProviderConfig:
     available_models: list[str] = field(default_factory=list)
     wire: str = "anthropic"
     scheduling: SchedulingConfig | None = None
+    use_proxy: bool = False
 
     @property
     def default_model(self) -> str | None:
@@ -291,8 +298,8 @@ def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
 
     Current schema: ``api_keys`` — a list whose entries are either a plain
     key string or a mapping ``{key: ..., note: ..., organization: ...,
-    project: ..., unlimited_weekly: ..., five_hour_weight: ...}``. The legacy
-    schema (``api_key`` plus optional ``fallback_keys``) is still accepted.
+    project: ..., unlimited_weekly: ..., five_hour_weight: ..., admin_key: ...}``.
+    The legacy schema (``api_key`` plus optional ``fallback_keys``) is still accepted.
     """
     raw = prov.get("api_keys")
     if raw is None:
@@ -330,6 +337,7 @@ def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
                 project=project,
                 unlimited_weekly=unlimited_raw,
                 five_hour_weight=weight,
+                admin_key=str(item.get("admin_key") or ""),
             ))
         else:
             raise ValueError(
@@ -459,6 +467,9 @@ def load_config(path: str | None = None) -> GatewayConfig:
             raise ValueError(
                 f"Provider '{name}': 'wire' must be one of {WIRES} (got '{wire}')"
             )
+        use_proxy = prov.get("use_proxy", False)
+        if not isinstance(use_proxy, bool):
+            raise ValueError(f"Provider '{name}': 'use_proxy' must be a boolean")
         cfg.providers[name] = ProviderConfig(
             name=name,
             base_url=prov["base_url"].rstrip("/"),
@@ -466,6 +477,7 @@ def load_config(path: str | None = None) -> GatewayConfig:
             available_models=[str(m) for m in available],
             wire=wire,
             scheduling=_parse_scheduling(name, prov.get("scheduling")),
+            use_proxy=use_proxy,
         )
 
     cfg.routes = _parse_routes(raw.get("routes", []), cfg.providers)
@@ -524,11 +536,12 @@ def _format_hhmm(minutes: int) -> str:
 
 def _serialize_key(k: ApiKey) -> dict | str:
     """Key entry → YAML value: a plain string, or a mapping that keeps the
-    note, team organization/project, and scheduling quota hints."""
+    note, team organization/project, OpenAI admin key, and quota hints."""
     has_meta = (
         k.note
         or k.organization
         or k.project
+        or k.admin_key
         or k.unlimited_weekly is not None
         or k.five_hour_weight != 1.0
     )
@@ -541,6 +554,8 @@ def _serialize_key(k: ApiKey) -> dict | str:
         data["organization"] = k.organization
     if k.project:
         data["project"] = k.project
+    if k.admin_key:
+        data["admin_key"] = k.admin_key
     if k.unlimited_weekly is not None:
         data["unlimited_weekly"] = k.unlimited_weekly
     if k.five_hour_weight != 1.0:
@@ -596,6 +611,8 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
             entry["available_models"] = list(prov.available_models)
         if prov.wire != "anthropic":
             entry["wire"] = prov.wire
+        if prov.use_proxy:
+            entry["use_proxy"] = True
         if prov.scheduling is not None:
             entry["scheduling"] = _serialize_scheduling(prov.scheduling)
         data["providers"][name] = entry
@@ -637,11 +654,14 @@ server:
 # carry `organization`/`project` — the team IDs copied once from the team
 # usage page's request headers; `flexgate usage` needs them to query the
 # team plan quota, and without them the entry is treated as a personal
-# coding-plan key.
+# coding-plan key. OpenAI entries may also carry an optional `admin_key`
+# (OpenAI Admin API key), used only for organization cost/spend-limit queries;
+# inference always uses the regular `key`.
 # `wire` selects the upstream protocol: "anthropic" (default, /v1/messages,
 # x-api-key) or "responses" (/v1/responses, Bearer) for Codex CLI against
-# Responses-compatible upstreams such as z.ai (https://api.z.ai/api/v1)
-# or Kimi (https://api.kimi.com/coding/v1). Anthropic-wire providers serve
+# Responses-compatible upstreams such as OpenAI (https://api.openai.com/v1),
+# z.ai (https://api.z.ai/api/v1), or Kimi (https://api.kimi.com/coding/v1).
+# Anthropic-wire providers serve
 # POST /v1/responses too — flexgate translates the protocol for them.
 # A route's `active_key` (see below)
 # selects which key its requests start from; when that key fails with a
@@ -693,6 +713,26 @@ providers:
       - "your-ustc-api-key"
     available_models:
       - "deepseek-v4-pro"
+  # OpenAI / GPT: native Responses API with two fallback keys. use_proxy
+  # auto-detects environment and common local HTTP/SOCKS proxies for both
+  # inference and probes (5-minute selection cache, direct fallback).
+  # The regular API key serves inference and availability probes. Set an optional OpenAI
+  # Admin API key to query organization month-to-date costs and the remaining
+  # monthly hard spend limit with `flexgate usage`.
+  openai:
+    base_url: "https://api.openai.com/v1"
+    wire: responses
+    use_proxy: true
+    api_keys:
+      - key: "your-openai-api-key-1"
+        note: "main account"
+        # admin_key: "your-openai-admin-key-1"  # optional, usage only
+      - key: "your-openai-api-key-2"
+        note: "backup account"
+        # admin_key: "your-openai-admin-key-2"  # optional, usage only
+    available_models:
+      - "gpt-6.3-astra"
+      - "gpt-6.2-sol"
 
 claude_settings:
   default_opus_model: "claude-opus-4-7"
@@ -734,6 +774,9 @@ routes:
   - pattern: "^claude-sonnet"
     provider: ustc
     model: "deepseek-v4-pro"
+  - pattern: "^gpt-"
+    provider: openai
+    preserve_model: true
   - pattern: ".*"           # catch-all
     provider: ustc
     model: "deepseek-v4-pro"

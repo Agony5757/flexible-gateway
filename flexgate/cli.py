@@ -171,12 +171,14 @@ def _provider_json(name: str, prov: ProviderConfig) -> dict:
                 "note": k.note or None,
                 "organization": k.organization or None,
                 "project": k.project or None,
+                "has_admin_key": bool(k.admin_key),
                 "unlimited_weekly": k.unlimited_weekly,
                 "five_hour_weight": k.five_hour_weight,
             }
             for i, k in enumerate(prov.api_keys)
         ],
         "models": list(prov.available_models),
+        "use_proxy": prov.use_proxy,
     }
     if prov.scheduling is not None:
         out["scheduling"] = _serialize_scheduling(prov.scheduling)
@@ -220,6 +222,8 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(f"  {pad} {_dim('key:')} {key_info}")
         models = ", ".join(prov.available_models) if prov.available_models else _dim("(no models listed)")
         print(f"  {pad} {_dim('models:')} {models}")
+        if prov.use_proxy:
+            print(f"  {pad} {_dim('proxy:')} auto-detect")
         if len(keys) > 1:
             chain = _dim(" → ").join(
                 f"#{i + 1} {_yellow(_mask_key(k.key))}" + (_green(f"[{k.note}]") if k.note else "")
@@ -368,6 +372,8 @@ def _print_usage_summary(
             else:
                 if quota is not None and quota.balance:
                     detail = f"balance {quota.balance}"
+                elif quota is not None and quota.summary:
+                    detail = quota.summary
                 elif r.ok:
                     detail = r.method
                 else:

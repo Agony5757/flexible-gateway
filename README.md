@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/flexgate)](https://pypi.org/project/flexgate/)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://agony5757.github.io/flexible-gateway/)
 
-本地 Anthropic API 网关，根据请求中的 model 名称自动路由到不同的 provider。同时提供 Claude Code settings.json 的自动管理功能，并通过 `/v1/responses` 支持 Codex CLI：Responses 兼容上游（z.ai、Kimi 等）直接透传，其余 anthropic wire 的 provider（智谱、MiniMax、小米、DeepSeek 等）由网关做协议转换。
+本地 Anthropic API 网关，根据请求中的 model 名称自动路由到不同的 provider。同时提供 Claude Code settings.json 的自动管理功能，并通过 `/v1/responses` 支持 Codex CLI：Responses 兼容上游（OpenAI、z.ai、Kimi 等）直接透传，其余 anthropic wire 的 provider（智谱、MiniMax、小米、DeepSeek 等）由网关做协议转换。
 
 完整文档见 **[agony5757.github.io/flexible-gateway](https://agony5757.github.io/flexible-gateway/)**（Sphinx 构建，源文件在 `docs/`，随 main 分支自动发布）。
 
@@ -16,7 +16,8 @@ Claude Code → localhost:8765 → opus  → z.ai (glm-5.1)
                            → sonnet → minimax (MiniMax-M3)
                            → haiku  → minimax (MiniMax-M3)
 
-Codex CLI  → localhost:8765/v1/responses → glm-5.3   → z.ai (Responses API，原生透传)
+Codex CLI  → localhost:8765/v1/responses → gpt-6.3-astra   → OpenAI (Responses API，原生透传)
+                                      → glm-5.3   → z.ai (Responses API，原生透传)
                                       → k3.1-pro  → kimi.com (Responses API，原生透传)
                                       → MiniMax-M4 → minimax (协议转换)
                                       → mimo-v2.6-pro → xiaomi (协议转换)
@@ -28,8 +29,8 @@ Codex CLI  → localhost:8765/v1/responses → glm-5.3   → z.ai (Responses API
 Codex CLI（≥0.84）只说 OpenAI Responses 协议（`wire_api = "chat"` 已被移除）。flexgate 的
 `POST /v1/responses` 端点按同样的 model 正则路由，key 轮换/调度/热重载全部复用：
 
-- 路由命中声明了 `wire: responses` 的 provider（z.ai `https://api.z.ai/api/v1`、
-  Kimi `https://api.kimi.com/coding/v1` 等）时**原样透传**，不做任何改写；
+- 路由命中声明了 `wire: responses` 的 provider（OpenAI `https://api.openai.com/v1`、
+  z.ai `https://api.z.ai/api/v1`、Kimi `https://api.kimi.com/coding/v1` 等）时**原样透传**，不做任何改写；
 - 路由命中 anthropic wire 的 provider（智谱、MiniMax、小米 MiMo、DeepSeek 等只提供
   `{base_url}/v1/messages` 的上游）时，网关做**协议转换**：Responses 请求 → Anthropic
   Messages 请求，Anthropic 回答（JSON 与 SSE）→ Responses 回答。因此 Codex CLI 可以直接
@@ -64,6 +65,17 @@ experimental_bearer_token = "gateway"   # 占位符，网关替换为真实 key
 
 ```yaml
 providers:
+  openai:                        # OpenAI / GPT：原生 Responses 上游
+    base_url: "https://api.openai.com/v1"
+    wire: responses
+    use_proxy: true               # 自动检测本地代理，推理和 probe 共用
+    api_keys:
+      - key: "your-openai-api-key-1"
+        # admin_key: "your-openai-admin-key-1"  # 可选：组织消费/上限查询
+      - key: "your-openai-api-key-2"
+        # admin_key: "your-openai-admin-key-2"  # 可选：组织消费/上限查询
+    available_models: ["gpt-6.3-astra", "gpt-6.2-sol"]
+
   zai-responses:                 # 原生 Responses 上游：透传
     base_url: "https://api.z.ai/api/v1"
     wire: responses
@@ -78,6 +90,9 @@ providers:
     available_models: ["MiniMax-M4"]
 
 routes:
+  - pattern: "^gpt-"
+    provider: openai
+    preserve_model: true       # GPT 模型名原样转发，两个 key 自动 fallback
   - pattern: "^glm-5\\.3-flash"
     provider: zai-responses
     model: "glm-5.3-flash"
@@ -267,8 +282,9 @@ Usage (timeout 15s per key)
 | GLM 团队版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit?type=2`，带 `bigmodel-organization`/`bigmodel-project` 头（取自 key 条目的 `organization`/`project` 字段） | 同一接口的团队版变体，返回 5 小时/每周窗口的积分用量；另查 `querySubscribeDetail` 显示套餐名与有效期，**两个端点都响应** |
 | USTC（api.llm.ustc.edu.cn，LiteLLM） | `GET /key/info`（Bearer 认证） | LiteLLM proxy 自带的 key 信息接口，返回 spend / max_budget / 限速等 |
 | DeepSeek（api.deepseek.com） | `GET /user/balance`（Bearer 认证） | 官方文档接口，返回预付费账户余额（总额 = 充值余额 + 未过期赠金，CNY/USD）；查询不消耗余额，统一摘要直接显示总额（如 `balance 489.61 CNY`），明细见 `flexgate usage --verbose` |
+| OpenAI（api.openai.com） | `GET /v1/organization/costs` + `GET /v1/organization/spend_limit`（使用条目里的 `admin_key`） | 官方组织管理接口，显示组织本月消费、月度硬性消费上限及剩余量。`admin_key` 是可选的 OpenAI Admin API key，仅用于查询；普通推理 key 仍放在 `key`。未配置时使用原生 Responses probe。普通推理 API 不直接暴露预付费账户余额 |
 | 小米 MiMo（token-plan-cn.xiaomimimo.com） | **无 key 可用的官方接口**（控制台内部接口需要浏览器 cookie，不采用） | 退化为 minimal probe |
-| 其他/未知平台 | minimal chat probe | 发一条输入 `"hi"`、`max_tokens=128` 的最小 `/v1/messages` 请求，验证 key 是否还能正常服务（会消耗极少量额度） |
+| 其他/未知平台 | minimal probe | anthropic wire 发 `/v1/messages`（输入 `"hi"`、`max_tokens=128`）；`wire: responses` 发 `/responses`（`max_output_tokens=128`），验证 key 是否还能正常服务（会消耗极少量额度） |
 
 如果某平台的专用接口调用失败，flexgate 会自动退化为 minimal probe 再试一次。
 用量查询接口多为平台内部接口，可能随时变动；查询结果仅供参考。
@@ -474,7 +490,8 @@ routes:                          # 从上到下匹配，首个命中生效
 | `server.host/port` | 网关监听地址 |
 | `providers.<name>.base_url` | Provider 的 API 地址 |
 | `providers.<name>.wire` | 上游协议：`anthropic`（默认，`{base_url}/v1/messages` + x-api-key）或 `responses`（`{base_url}/responses` + Bearer，原生 Responses 上游）。`/v1/responses` 请求命中 anthropic wire 的 provider 时由网关做协议转换 |
-| `providers.<name>.api_keys` | API key 列表（一个或多个，互为 fallback）；每项为 key 字符串或 `{key, note}`（`note` 是备注）。智谱团队版 key 还可加 `organization`/`project`（团队组织/项目 ID），供 `flexgate usage` 查询团队套餐额度 |
+| `providers.<name>.use_proxy` | 默认 `false`。设为 `true` 后自动检测环境变量和常见本地代理端口（HTTP/SOCKS），推理、healthcheck、usage probe 共用选中的代理；选择缓存 5 分钟，检测不到时回退直连 |
+| `providers.<name>.api_keys` | API key 列表（一个或多个，互为 fallback）；每项为 key 字符串或 `{key, note}`（`note` 是备注）。智谱团队版 key 还可加 `organization`/`project`，供 `flexgate usage` 查询团队套餐额度；OpenAI 条目可加 `admin_key`（可选 Admin API key），仅供组织消费/硬性上限查询，推理仍使用 `key` |
 | `providers.<name>.available_models` | 该 provider 的可用模型列表，首个条目作为路由省略 `model` 时的回退模型 |
 | `claude_settings.*` | 写入 settings.json 的模型和超时配置 |
 | `routes[].pattern` | 正则匹配请求中的 model 字段（匹配前归一化裸别名 `sonnet`/`opus`/`haiku`/`default` 与旧编号名） |

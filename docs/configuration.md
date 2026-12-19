@@ -44,6 +44,18 @@ providers:
         note: "队友名"
         organization: "org-XXXXXXXX"  # GLM 团队版 key：组织/项目 ID
         project: "proj_XXXXXXXX"      # （flexgate usage 查团队套餐额度用）
+  openai:                         # OpenAI / GPT 原生 Responses API
+    base_url: "https://api.openai.com/v1"
+    wire: responses
+    use_proxy: true                # 自动检测本地代理，推理和 probe 共用
+    api_keys:
+      - key: "your-openai-api-key-1"
+        note: "主账号"
+        # admin_key: "your-openai-admin-key-1"  # 可选：组织消费/上限查询
+      - key: "your-openai-api-key-2"
+        note: "备用账号"
+        # admin_key: "your-openai-admin-key-2"  # 可选：组织消费/上限查询
+    available_models: ["gpt-6.3-astra", "gpt-6.2-sol"]
 
 claude_settings:
   default_opus_model: "claude-opus-4-7"
@@ -72,6 +84,9 @@ routes:                          # 从上到下匹配，首个命中生效
   - pattern: "^claude-haiku"
     provider: minimax
     model: "MiniMax-M3"
+  - pattern: "^gpt-"            # Codex 里的 GPT 模型名原样转发给 OpenAI
+    provider: openai
+    preserve_model: true
   - pattern: ".*"               # 兜底
     provider: minimax
     model: "MiniMax-M3"
@@ -84,10 +99,11 @@ routes:                          # 从上到下匹配，首个命中生效
 | `server.host/port` | 网关监听地址 |
 | `providers.<name>.base_url` | Provider 的 API 地址 |
 | `providers.<name>.wire` | 上游协议：`anthropic`（默认，`{base_url}/v1/messages` + x-api-key）或 `responses`（`{base_url}/responses` + Bearer，原生 Responses 上游，Codex CLI 用）。`POST /v1/responses` 命中 anthropic wire 的 provider 时由网关做协议转换，见 [HTTP API](api.md#post-v1responses) |
-| `providers.<name>.api_keys` | API key 列表（一个或多个，互为 fallback）；每项为 key 字符串或 `{key, note}`（`note` 是备注）。GLM 团队版 key 还可加 `organization`/`project`（团队组织/项目 ID），供 `flexgate usage` 查询团队套餐额度；未配置时按个人版 coding plan key 处理 |
-| `providers.<name>.available_models` | 该 provider 的可用模型列表，首个条目作为路由省略 `model` 时的回退模型 |
+| `providers.<name>.use_proxy` | 默认 `false`。设为 `true` 后自动检测环境变量和常见本地代理端口（HTTP/SOCKS），推理、healthcheck、usage probe 共用选中的代理；选择缓存 5 分钟，检测不到时回退直连 |
+| `providers.<name>.api_keys` | API key 列表（一个或多个，互为 fallback）；每项为 key 字符串或 `{key, note}`（`note` 是备注）。GLM 团队版 key 还可加 `organization`/`project`（团队组织/项目 ID），供 `flexgate usage` 查询团队套餐额度；未配置时按个人版 coding plan key 处理。OpenAI 条目可加 `admin_key`（可选 Admin API key），仅供组织本月消费/硬性上限查询，推理始终使用 `key`；未配置时走 Responses 可用性探测 |
+| `providers.<name>.available_models` | 该 provider 的可用模型列表，首个条目作为路由省略 `model` 时的回退模型。请求里的模型名与列表条目按大小写不敏感匹配，命中时以列表里的写法为准（MiniMax 把 DeepSeek 写作 `DeepSeek-Flash`，官方 API 用 `deepseek-flash`） |
 | `claude_settings.*` | 写入 settings.json 的模型和超时配置 |
-| `routes[].pattern` | 正则匹配请求中的 model 字段 |
+| `routes[].pattern` | 正则匹配请求中的 model 字段（大小写敏感；需要同时匹配 `DeepSeek-Flash` 和 `deepseek-flash` 时写 `(?i)^deepseek`） |
 | `routes[].provider` | 路由到的 provider 名称 |
 | `routes[].model` | 可选，替换发给 provider 的模型名 |
 | `routes[].active_key` | 可选，1 起始的 provider api_keys 序号，该路由的请求从哪个 key 开始（默认 1，即第一个 key） |

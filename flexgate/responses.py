@@ -18,7 +18,8 @@ Responses request                 Anthropic request
 ``instructions``, system/developer ``system``
 input items                      ``messages`` (adjacent same-role merged)
 ``max_output_tokens``            ``max_tokens`` (model-specific default)
-``reasoning.effort``             ``output_config.effort`` on supported MiniMax models
+``reasoning.effort``             ``output_config.effort`` on models that accept it
+                                 (MiniMax-M4, DeepSeek-Flash)
 ``tools`` function/local_shell/  ``tools`` (``input_schema``)
 custom
 ``tool_choice``                  ``tool_choice`` (``none`` drops the tools)
@@ -60,9 +61,12 @@ logger = logging.getLogger("flexgate.responses")
 
 # Anthropic requires max_tokens; Responses clients may omit max_output_tokens.
 DEFAULT_MAX_TOKENS = 8192
-_MINIMAX_EFFORT_MODELS = {"minimax-m4"}
+# Models whose Anthropic endpoint accepts `output_config.effort` (reasoning.effort
+# is forwarded to them) and a large output budget: MiniMax-M4 and DeepSeek-Flash
+# (served by both MiniMax and the official DeepSeek API).
+_EFFORT_MODELS = {"minimax-m4", "deepseek-flash"}
 _MODEL_OUTPUT_BUDGETS = {
-    **dict.fromkeys(_MINIMAX_EFFORT_MODELS, 65536),
+    **dict.fromkeys(_EFFORT_MODELS, 65536),
     "glm-5.4": 32768,
     "glm-5.3": 32768,
     "glm-5.3-flash": 32768,
@@ -443,7 +447,7 @@ def responses_request_to_anthropic(
     out["max_tokens"] = max_tokens
 
     reasoning = body.get("reasoning")
-    if (forward_effort or ctx.model.casefold() in _MINIMAX_EFFORT_MODELS) and isinstance(reasoning, dict):
+    if (forward_effort or ctx.model.casefold() in _EFFORT_MODELS) and isinstance(reasoning, dict):
         effort = reasoning.get("effort")
         if effort is not None:
             if effort == "minimal":

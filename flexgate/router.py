@@ -111,15 +111,20 @@ def _resolve_model(provider: ProviderConfig, route: RouteConfig, incoming_model:
 
     Explicit `route.model` always wins. When omitted, preserve the incoming
     model if `route.preserve_model` is set or the model is already listed in
-    `provider.available_models`; otherwise fall back to the provider's first
+    `provider.available_models` (matched case-insensitively, since upstreams
+    spell the same model differently — MiniMax answers to both `deepseek-flash`
+    and `DeepSeek-Flash`); otherwise fall back to the provider's first
     available model (for Claude tier aliases like `claude-sonnet-4-6`).
     """
     if route.model:
         return route.model
     if route.preserve_model and incoming_model:
         return incoming_model
-    if incoming_model and incoming_model in provider.available_models:
-        return incoming_model
+    if incoming_model:
+        folded = incoming_model.casefold()
+        for available in provider.available_models:
+            if available.casefold() == folded:
+                return available
     if provider.available_models:
         return provider.available_models[0]
     raise ValueError(

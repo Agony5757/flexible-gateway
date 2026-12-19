@@ -11,7 +11,8 @@ server:
 # GLM Coding Plan 团队版 key 还需在 key 条目上配置 organization 和
 # project（团队组织/项目 ID，从团队用量页的浏览器请求头里一次性获取）；
 # flexgate usage 依赖这两个字段查询团队套餐额度，未配置则按个人版
-# coding plan key 查询。
+# coding plan key 查询。OpenAI 条目还可配置可选的 admin_key（Admin API key），
+# 仅供 usage 查询组织本月消费与硬性消费上限；推理始终使用 key 本身。
 providers:
   minimax:
     base_url: "https://api.minimaxi.com/anthropic"
@@ -23,6 +24,9 @@ providers:
       - "your-minimax-api-key-3"   # 纯字符串写法（无备注）
     available_models:
       - "MiniMax-M3"
+      # MiniMax 同时托管 DeepSeek（上游规范名 DeepSeek-Flash，网关按大小写
+      # 不敏感匹配，可写 deepseek-flash）；支持思考、图像、工具与流式。
+      - "deepseek-flash"
   # GLM Coding Plan：z.ai（api.z.ai）和智谱（open.bigmodel.cn）是同一账号
   # 体系，同一把 key 在两个端点都可用（哪个端点不稳就换 base_url）。
   # usage 检查按 key 条目区分：未配 organization/project 的是个人版
@@ -55,6 +59,25 @@ providers:
       - "your-ustc-api-key"
     available_models:
       - "deepseek-v4-pro"
+  # OpenAI / GPT：原生 Responses API，两个 key 互为 fallback。
+  # use_proxy 自动检测环境变量及常见本地 HTTP/SOCKS 代理端口，推理和 probe
+  # 共用检测结果；选择缓存 5 分钟，检测不到代理时回退直连。
+  # 普通 API key 用于推理和可用性检查；如需 flexgate usage 查询组织本月
+  # 消费及硬性消费上限的剩余量，在对应条目配置 OpenAI Admin API key。
+  openai:
+    base_url: "https://api.openai.com/v1"
+    wire: responses
+    use_proxy: true
+    api_keys:
+      - key: "your-openai-api-key-1"
+        note: "主账号"
+        # admin_key: "your-openai-admin-key-1"  # 可选：仅用于用量查询
+      - key: "your-openai-api-key-2"
+        note: "备用账号"
+        # admin_key: "your-openai-admin-key-2"  # 可选：仅用于用量查询
+    available_models:
+      - "gpt-6.3-astra"
+      - "gpt-6.2-sol"
 
 claude_settings:
   default_opus_model: "claude-opus-4-7"
@@ -89,6 +112,9 @@ routes:
   - pattern: "^claude-sonnet"
     provider: ustc
     model: "deepseek-v4-pro"
+  - pattern: "^gpt-"
+    provider: openai
+    preserve_model: true       # GPT 模型名原样转发给 OpenAI
   - pattern: ".*"
     provider: ustc
     model: "deepseek-v4-pro"

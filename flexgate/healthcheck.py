@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import httpx
 
 from flexgate.config import GatewayConfig, ProviderConfig, is_placeholder_key
+from flexgate.upstream_proxy import close_upstream_proxy_clients, get_upstream_client
 
 logger = logging.getLogger("flexgate.healthcheck")
 
@@ -106,6 +107,7 @@ async def _check_one(
             "api_key looks like a placeholder — edit your config.yaml",
         )
 
+    client = await get_upstream_client(client, provider)
     if provider.wire == "responses":
         url = f"{provider.base_url}/responses"
         headers = {
@@ -193,7 +195,10 @@ async def check_providers_async(
         return []
     async with httpx.AsyncClient() as client:
         tasks = [_check_one(client, p, m, timeout) for p, m in targets]
-        return await asyncio.gather(*tasks)
+        try:
+            return await asyncio.gather(*tasks)
+        finally:
+            await close_upstream_proxy_clients()
 
 
 def check_providers(

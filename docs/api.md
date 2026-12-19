@@ -24,17 +24,21 @@ Flexgate 在本地监听（默认 `127.0.0.1:8765`）提供以下端点：
 - key 级 fallback：可重试错误按 `api_keys` 顺序切换（详见
   [配置文件](configuration.md#key-fallback)）。
 - **多模态降级**：请求携带图片块且目标模型不在多模态允许列表
-  （`MULTIMODAL_MODELS`，当前为 `MiniMax-M3`、`glm-4.6v`）中时，图片会被
-  剥离，并在请求与响应中注入 `[flexgate]` 文本说明，避免非多模态上游报 4xx。
+  （`MULTIMODAL_MODELS`，当前为 `MiniMax-M3`、`MiniMax-M3.1-Flash`、
+  `MiniMax-M4`、`k3.1-pro`、`k3.1-pro-highspeed`、`k3`、`k3-256k`、
+  `kimi-for-coding`、`deepseek-flash`、`glm-5.4`、`glm-5.3-flash`、
+  `glm-4.6v`）中时，图片会被剥离，并在请求与响应中注入 `[flexgate]` 文本
+  说明，避免非多模态上游报 4xx。匹配不区分大小写：MiniMax 把 DeepSeek 写作
+  `DeepSeek-Flash`，官方 API 用 `deepseek-flash`，两种写法都保留图片。
 
 ## POST /v1/responses
 
 OpenAI Responses API 端点，Codex CLI 用的协议。请求体中的 `model` 字段走与
 `/v1/messages` 完全相同的正则路由、key fallback 和热重载：
 
-- **原生透传**：路由命中 `wire: responses` 的 provider（z.ai
-  `https://api.z.ai/api/v1`、Kimi `https://api.kimi.com/coding/v1` 等）时，
-  请求与回答（含 SSE）原样转发。
+- **原生透传**：路由命中 `wire: responses` 的 provider（OpenAI
+  `https://api.openai.com/v1`、z.ai `https://api.z.ai/api/v1`、Kimi
+  `https://api.kimi.com/coding/v1` 等）时，请求与回答（含 SSE）原样转发。
 - **协议转换**：路由命中 anthropic wire 的 provider（智谱、MiniMax、小米 MiMo、
   DeepSeek 等只有 `{base_url}/v1/messages` 的上游）时，由 `flexgate/responses.py`
   双向转换：
