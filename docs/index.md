@@ -32,8 +32,9 @@ Claude Code → localhost:8765 → opus  → z.ai (glm-5.1)
 - **OpenAI 兼容图像生成**：`POST /v1/images/generations` 自动转 MiniMax
   `image-01`，详见 [HTTP API](api.md)
 - **用量查询**：`flexgate status` / `flexgate usage` 按平台适配器查询每个
-  key 的实时额度（MiniMax、Kimi Code、z.ai、LiteLLM 等）；查询失败的 key
-  自动缓存跳过，`usage --force` 强制重查
+  key 的实时额度（MiniMax、Kimi Code、z.ai、LiteLLM 等）；`usage` 默认只查有
+  用量接口的 key 并支持 `--provider` / `--key` 筛选与 `--every` 循环查询，
+  查询失败的 key 自动缓存跳过，`usage --force` 强制重查并 probe 无接口 key
 - **Claude Code settings 管理**：import / apply 双向同步
 - **配置同步**：`flexgate sync` 通过 confsync 服务器加密同步配置
 - **自愈升级**：`flexgate doctor` 体检、`flexgate update` 一键升级并迁移配置

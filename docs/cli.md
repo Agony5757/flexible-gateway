@@ -83,10 +83,13 @@ flexgate service uninstall           # 停止、禁用并删除 unit
 flexgate status                  # providers + fallback 链 + 每个 key 的用量摘要 + 当前路由
 flexgate status --no-usage       # 跳过用量查询，只看配置
 flexgate status --usage-timeout 30
-flexgate usage                   # 只看每个 key 的用量/额度（统一摘要，剩余量）
+flexgate usage                   # 只看有用量接口的 key 的用量/额度（统一摘要，剩余量）
 flexgate usage --usage-timeout 30
+flexgate usage --provider xxx    # 只查指定 provider
+flexgate usage --provider xxx --key main  # 只查该 provider 下 note 为 main 的 key（--key 需配 --provider）
+flexgate usage --every 1h30m     # 循环查询（支持 30s / 30m / 1h30m，最小 30s，Ctrl-C 停止）
 flexgate usage --used            # 窗口百分比显示为已用量（默认 --remain 显示剩余量）
-flexgate usage --force           # 重查上次失败的 key（默认跳过，读缓存）
+flexgate usage --force           # 额外 probe 无用量接口的 key + 重查上次失败的 key
 flexgate usage --verbose         # 显示各适配器的原始明细（旧行为）
 flexgate usage --time-format hours  # 倒计时以小时计（dhm / hours / minutes）
 ```
@@ -99,10 +102,12 @@ flexgate usage --time-format hours  # 倒计时以小时计（dhm / hours / minu
 平台未返回的 `?` 值按固定语义处理（余额 `?` → `0%`，重置时间 `?` →
 `—` 无倒计时）。字段、JSON 结构与 `?` 语义详见[用量查询](usage.md)。
 
-查询失败的 key 会被缓存并在此后的 `status` / `usage` 中默认跳过
-（显示为 `cached failure` 并附带提示），`--force` 强制重新查询；
-详见[用量查询](usage.md)。各平台的用量查询适配器同样见
-[用量查询](usage.md)。
+`usage` 默认只查询有专用用量接口的 key，无接口的 key 不加 `--force` 不查询
+（`status` 的用量段仍会查全部 key）。查询失败的 key 会被缓存并在此后的
+`status` / `usage` 中默认跳过（显示为 `cached failure` 并附带提示），
+`--force` 强制重新查询并包含无接口 key 的 probe；`--every` 配合 `--json`
+时每轮输出一行 NDJSON。详见[用量查询](usage.md)。各平台的用量查询适配器
+同样见[用量查询](usage.md)。
 
 ## 查看日志（log）
 

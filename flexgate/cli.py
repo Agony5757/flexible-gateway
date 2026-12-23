@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import os
 import sys
 
@@ -86,6 +87,39 @@ def _now_str() -> str:
     from datetime import datetime
 
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+_INTERVAL_PART_RE = re.compile(r"(\d+(?:\.\d+)?)([smhd])", re.IGNORECASE)
+_INTERVAL_BARE_RE = re.compile(r"\d+(?:\.\d+)?")
+_INTERVAL_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+MIN_USAGE_EVERY_SECONDS = 30.0
+
+
+def _parse_every(value: str) -> float:
+    """Parse `--every` intervals such as '30s', '30m' or '1h30m' (minimum 30s)."""
+    text = value.strip()
+    invalid = argparse.ArgumentTypeError(
+        f"invalid interval '{value}' (expected e.g. 30s, 30m, 1h30m)"
+    )
+    if _INTERVAL_BARE_RE.fullmatch(text):
+        total = float(text)
+    else:
+        total = 0.0
+        pos = 0
+        for match in _INTERVAL_PART_RE.finditer(text):
+            if match.start() != pos:
+                raise invalid
+            total += float(match.group(1)) * _INTERVAL_UNITS[match.group(2).lower()]
+            pos = match.end()
+        if pos == 0 or pos != len(text):
+            raise invalid
+    if not math.isfinite(total) or total <= 0:
+        raise invalid
+    if total < MIN_USAGE_EVERY_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"--every interval must be at least 30s (got '{value}')"
+        )
+    return total
 
 # ── run (foreground debugging) ─────────────────────────────────────
 
@@ -266,6 +300,28 @@ def _status_json_payload(config: GatewayConfig, config_path: str, args: argparse
     return payload
 
 
+def _validate_usage_filter(
+    config: GatewayConfig, provider_name: str | None, key_note: str | None
+) -> None:
+    if key_note is not None and provider_name is None:
+        raise ValueError(
+            "--key requires --provider (e.g. flexgate usage --provider xxx --key note-name)"
+        )
+    if provider_name is not None and provider_name not in config.providers:
+        available = ", ".join(config.providers) or "(none configured)"
+        raise ValueError(
+            f"Unknown provider '{provider_name}'. Available providers: {available}"
+        )
+    if key_note is not None:
+        keys = config.providers[provider_name].api_keys
+        if not any(entry.note == key_note for entry in keys):
+            notes = [entry.note for entry in keys if entry.note]
+            known = ", ".join(notes) or "(none of this provider's keys have notes)"
+            raise ValueError(
+                f"Provider '{provider_name}' has no key with note '{key_note}'. Key notes: {known}"
+            )
+
+
 def cmd_usage(args: argparse.Namespace) -> None:
     config_path = args.config
     if not os.path.exists(config_path):
@@ -278,26 +334,81 @@ def cmd_usage(args: argparse.Namespace) -> None:
     timeout = getattr(args, "usage_timeout", 15.0)
     force = getattr(args, "force", False)
     verbose = getattr(args, "verbose", False)
+    provider_name = getattr(args, "provider", None)
+    key_note = getattr(args, "key", None)
+    every = getattr(args, "every", None)
+    as_json = _wants_json(args)
 
-    if _wants_json(args):
-        from flexgate.usage import duplicate_providers, run_usage_check
+    try:
+        _validate_usage_filter(config, provider_name, key_note)
+    except ValueError as exc:
+        if as_json:
+            _json_fail(str(exc))
+        err(str(exc), 1)
 
-        usage = run_usage_check(config, timeout=timeout, force=force)
-        payload = {
-            "ok": True,
-            "version": __version__,
-            "force": force,
-            **_usage_section_json(
-                usage, timeout, verbose=verbose, duplicates=duplicate_providers(config)
-            ),
-        }
-        _emit_json(payload)
+    def run_once(cfg: GatewayConfig) -> None:
+        if as_json:
+            from flexgate.usage import duplicate_providers, no_api_providers, run_usage_check
+
+            usage = run_usage_check(
+                cfg, timeout=timeout, force=force,
+                include_probe=force, provider=provider_name, key_note=key_note,
+            )
+            duplicates = duplicate_providers(
+                cfg, provider=provider_name, key_note=key_note, include_probe=force
+            )
+            payload = {
+                "ok": True,
+                "version": __version__,
+                "force": force,
+                "no_api_providers": no_api_providers(
+                    cfg, provider=provider_name, key_note=key_note, include_probe=force
+                ),
+                **_usage_section_json(
+                    usage, timeout, verbose=verbose, duplicates=duplicates
+                ),
+            }
+            if every is not None:
+                payload["every"] = every
+                print(json.dumps(payload, ensure_ascii=False, default=str), flush=True)
+            else:
+                _emit_json(payload)
+            return
+
+        print(_dim(_now_str()))
+        _print_usage(
+            cfg, timeout, force=force, verbose=verbose,
+            time_format=getattr(args, "time_format", "dhm"),
+            quota_view=getattr(args, "quota_view", None) or "remain",
+            provider=provider_name, key_note=key_note, include_probe=force,
+        )
+        sys.stdout.flush()
+
+    if every is None:
+        run_once(config)
         return
 
-    print(_dim(_now_str()))
-    _print_usage(config, timeout, force=force, verbose=verbose,
-                 time_format=getattr(args, "time_format", "dhm"),
-                 quota_view=getattr(args, "quota_view", None) or "remain")
+    try:
+        first = True
+        while True:
+            if not first and not as_json:
+                print()
+            first = False
+            run_once(config)
+            time.sleep(every)
+            try:
+                next_config = load_config(config_path)
+                _validate_usage_filter(next_config, provider_name, key_note)
+                config = next_config
+            except Exception as exc:
+                message = f"could not reload config for next check: {exc}"
+                if as_json:
+                    print(json.dumps({"ok": False, "error": message}, ensure_ascii=False), flush=True)
+                else:
+                    err(message)
+    except KeyboardInterrupt:
+        if not as_json:
+            print()
 
 
 def _usage_section_json(
@@ -411,16 +522,38 @@ def _print_usage(
     verbose: bool = False,
     time_format: str = "dhm",
     quota_view: str = "remain",
+    *,
+    provider: str | None = None,
+    key_note: str | None = None,
+    include_probe: bool = True,
 ) -> None:
-    from flexgate.usage import FORCE_HINT, duplicate_providers, run_usage_check
+    from flexgate.usage import (
+        FORCE_HINT,
+        duplicate_providers,
+        no_api_providers,
+        run_usage_check,
+    )
 
     print("\n" + _bold("Usage") + _dim(f" (timeout {timeout:g}s per key)"))
-    usage = run_usage_check(config, timeout=timeout, force=force)
-    duplicates = duplicate_providers(config)
+    usage = run_usage_check(
+        config, timeout=timeout, force=force,
+        include_probe=include_probe, provider=provider, key_note=key_note,
+    )
+    duplicates = duplicate_providers(
+        config, provider=provider, key_note=key_note, include_probe=include_probe
+    )
     order = [name for name in config.providers if name in usage or name in duplicates]
     skipped = sum(1 for results in usage.values() for r in results if r.skipped)
     if skipped:
         print(_dim(f"  {skipped} key(s) skipped — last check failed ({FORCE_HINT})"))
+    no_api = no_api_providers(
+        config, provider=provider, key_note=key_note, include_probe=include_probe
+    )
+    if no_api:
+        print(_dim(
+            f"  {len(no_api)} provider(s) without usage API skipped: "
+            f"{', '.join(no_api)} (probe with --force)"
+        ))
     if verbose:
         _print_usage_verbose(usage, duplicates, order)
     else:
@@ -1843,7 +1976,7 @@ def main() -> None:
 
     usage_p = sub.add_parser(
         "usage",
-        help="Show per-key usage/quota for all configured providers",
+        help="Show per-key usage/quota for configured providers with a usage API",
     )
     usage_p.add_argument(
         "--usage-timeout", type=float, default=15.0,
@@ -1851,7 +1984,19 @@ def main() -> None:
     )
     usage_p.add_argument(
         "--force", action="store_true",
-        help="Recheck keys whose last usage check failed (skipped by default)"
+        help="Also probe keys without a usage API and recheck keys whose last check failed"
+    )
+    usage_p.add_argument(
+        "--provider", default=None, metavar="NAME",
+        help="Only query this provider (by config name)"
+    )
+    usage_p.add_argument(
+        "--key", default=None, metavar="NOTE",
+        help="Only query the key with this note (requires --provider)"
+    )
+    usage_p.add_argument(
+        "--every", type=_parse_every, default=None, metavar="DURATION",
+        help="Repeat every interval, e.g. 30m or 1h30m (minimum 30s; Ctrl-C to stop; with --json streams NDJSON)"
     )
     usage_p.add_argument(
         "--verbose", action="store_true",

@@ -1,6 +1,10 @@
 # 用量查询
 
-`flexgate status` 和 `flexgate usage` 会逐一查询**每个 key** 的用量/额度。
+`flexgate usage` 默认查询所有**有用量查询接口（专用适配器）**的 key；
+没有 key 可用用量接口的平台/key（小米 MiMo、未知平台、未配 `admin_key` 的
+OpenAI 普通推理 key）默认**不发起查询**（终端只打印一行说明，`--json` 里
+列入 `no_api_providers`），只有加 `--force` 才会用 minimal probe 去查它们。
+`flexgate status` 的用量段仍查询每个 key（含 probe）。
 两者的第一行都会显示本地系统时间（`usage` 单独一行；`status` 附在首行
 版本号旁），标注本次快照的生成时刻。
 默认输出**统一摘要**：每个 key 一行，包含套餐名、5 小时窗口余额百分比、
@@ -43,6 +47,36 @@
 `flexgate usage --json` / `status --json` 的 `usage.duplicates` 字段仍给出
 同样的映射（provider → 已展示这些 key 的 provider 列表）。占位符 key 不参与
 去重（本地状态，不发请求）。
+
+显式指定 `--provider` / `--key` 时，去重只在本次筛选范围内进行：因此即使某
+provider 的 key 平时归属另一个 provider（如 `zai-resp` 与 `zhipu` 共用 key），
+`flexgate usage --provider zai-resp` 也仍会直接查询 `zai-resp` 本身。
+
+## 按 provider / key 筛选与循环查询
+
+```bash
+flexgate usage --provider zhipu                 # 只查 zhipu 这个 provider
+flexgate usage --provider zhipu --key main      # 只查 zhipu 下 note 为 main 的 key
+flexgate usage --provider xiaomi --force        # 该 provider 无用量接口，加 --force 才发 probe
+flexgate usage --every 30m                      # 立即查一次，之后每 30 分钟查一次，Ctrl-C 停止
+flexgate usage --provider zhipu --every 1h30m   # 筛选与循环可组合
+flexgate usage --every 1h30m --json             # 循环模式配合 --json 输出 NDJSON
+```
+
+- **`--provider NAME`**：按配置文件里的 provider 名精确筛选；provider 不存在时报错退出
+  （exit 1，`--json` 输出 `{"ok": false, "error": ...}`），不发任何请求。
+- **`--key NOTE`**：必须与 `--provider` 一起使用，匹配该 provider 下 `api_keys` 条目里
+  `note` **完全相等**的 key（不是 key 明文、也不是序号）。找不到对应 note 或只给 `--key`
+  不给 `--provider` 都会报错退出（exit 1），不发请求。若多把 key 写了同一个 note，会全部匹配。
+- **`--every DURATION`**：支持 `d` / `h` / `m` / `s` 组合（如 `45s`、`30m`、`1h30m`），
+  纯数字按秒计（如 `90` = 90 秒）；**最小间隔为 30s**，小于 30s 或格式错误时 argparse
+  直接报错退出（exit 2）。
+  - 第一轮**立即执行**，之后每轮查询结束后休眠指定间隔再查下一轮（不会并发重叠）。
+  - 每轮开始前会重新读取并校验 `config.yaml`，因此循环过程中改配置下一轮即可生效；
+    某次重读失败时向 stderr（或 JSON 错误行）打印错误并沿用上次配置继续循环。
+  - 按 `Ctrl-C` 干净退出（退出码 0）。
+  - 与 `--json` 同用时不输出多行缩进的大 JSON 数组，而是每轮输出**一行紧凑 JSON 对象**
+    （NDJSON，并附带 `"every": <秒数>` 字段），方便接 `jq` 或写入日志管道。
 
 :::{caution}
 用量查询接口多为平台内部接口，可能随时变动；查询结果仅供参考。
@@ -162,6 +196,9 @@ Usage (timeout 15s per key)
   字段；它不表示预付费账户余额，`balance` 仍为 `null`。
 - 平台额外信息保留在 `window_hours`（如 5.0）和 `used`（已用/总量文本，
   如 `"264/35000 credits"` 或 `"37/100"`）。
+- `flexgate usage --json` 顶层另有 `"force"` 和 `"no_api_providers"` 字段：
+  后者列出因无专用用量接口且未加 `--force` 而整体未查询的 provider 名
+  （`--every` + `--json` 的 NDJSON 行里还含 `"every"`）。
 - key 一律掩码显示，永不输出明文。
 
 ## 查询失败缓存与 `--force`
@@ -190,8 +227,10 @@ Usage (timeout 15s per key)
 
 - 跳过的 key 按**上次结果**显示状态：key 仍可用的显示暗色 ✓ +
   `cached (… ago)`，彻底失败的显示暗色 ✗ + `cached failure (… ago)`。
-- `flexgate usage --force` 忽略缓存、重新查询所有 key 并更新缓存；
-  重查干净成功（无任何报错）的 key 会自动清除缓存条目，恢复默认实时查询。
+- `flexgate usage --force` 忽略缓存、重新查询并更新缓存；同时它还会包含
+  默认跳过的**无用量接口 key**（用 minimal probe 查询），即 `--force` =
+  重查缓存失败 + 探测无接口平台。重查干净成功（无任何报错）的 key 会自动
+  清除缓存条目，恢复默认实时查询。
 - 占位符 key（未填写的默认值）不会进入缓存。
 
 ## 新增平台适配器

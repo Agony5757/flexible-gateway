@@ -238,17 +238,24 @@ Trusted Publisher（repo: `Agony5757/flexible-gateway`，workflow: `release.yml`
 flexgate status                  # providers + fallback 链 + 每个 key 的用量摘要 + 当前路由
 flexgate status --no-usage       # 跳过用量查询，只看配置
 flexgate status --usage-timeout 30
-flexgate usage                   # 只看每个 key 的用量/额度（统一摘要，剩余量）
+flexgate usage                   # 只看有用量接口的 key 的用量/额度（统一摘要，剩余量）
 flexgate usage --usage-timeout 30
+flexgate usage --provider xxx    # 只查指定 provider
+flexgate usage --provider xxx --key main  # 只查该 provider 下 note 为 main 的 key（--key 需配 --provider）
+flexgate usage --every 1h30m     # 循环查询（支持 30s / 30m / 1h30m，最小 30s，Ctrl-C 停止）
 flexgate usage --used            # 窗口百分比显示为已用量（默认 --remain 显示剩余量）
-flexgate usage --force           # 重查上次失败的 key（默认跳过，读缓存）
+flexgate usage --force           # 额外 probe 无用量接口的 key + 重查上次失败的 key
 flexgate usage --verbose         # 显示各适配器的原始明细（旧行为）
 flexgate usage --time-format hours  # 倒计时格式：dhm（默认）/ hours / minutes
 ```
 
 `flexgate status` 展示当前配置中的所有 provider、每个 provider 的 key 及
 fallback 链、当前生效的路由，并逐一查询**每个 key** 的用量/额度；
-`flexgate usage` 只输出其中的用量部分。
+`flexgate usage` 只输出用量部分，且默认只查询有用量接口的 key（无接口的
+小米 MiMo、未知平台、未配 `admin_key` 的 OpenAI key 只在加 `--force` 时才
+通过 minimal probe 查询）。`--every` 支持 `d`/`h`/`m`/`s` 组合（纯数字按秒），
+第一轮立即执行，最小间隔 30s，每轮重读配置，按 `Ctrl-C` 退出；
+`--every` 搭配 `--json` 时每轮输出一行紧凑 JSON（NDJSON，含 `"every"` 字段）。
 
 用量默认输出**统一摘要**——每个 key 一行的套餐名、带 `remaining`/`used`
 标签的 5h 与周窗口百分比、5h 剩余时间、周用量剩余时间（百分比是剩余
@@ -269,7 +276,8 @@ Usage (timeout 15s per key)
 （典型场景：原生 Responses 的 `zai-responses` 与 anthropic wire 的 `zhipu`
 共用同一批 key），查询会归到一个「归属」provider（优先有专用用量接口的、
 再优先 anthropic wire 的），另一个 provider 不再重复查询，也不在终端输出中显示；
-`--json` 里仍保留对应的 `duplicates` 字段。
+`--json` 里仍保留对应的 `duplicates` 字段。显式用 `--provider` / `--key` 指定范围时，
+去重只在该范围内进行，确保指定的 provider/key 本身被查询。
 
 各平台的用量查询方式差异很大，flexgate 按 `base_url` 自动选择适配器
 （GLM 平台还按 key 条目是否配置 `organization`/`project` 区分个人版/团队版）：
@@ -293,7 +301,8 @@ Usage (timeout 15s per key)
 证明 key 仍可用，例如智谱的按量付费 key）会记入
 `~/.flexgate/usage-cache.json`（只存 key 指纹，不存明文），此后 `status` /
 `usage` 默认跳过这些 key 并显示缓存错误与提示（`cached failure`）；
-`flexgate usage --force` 强制重查并更新缓存，干净成功后自动恢复实时查询。
+`flexgate usage --force` 强制重查并更新缓存（同时包含无用量接口 key 的
+probe），干净成功后自动恢复实时查询。
 
 ### HTTP API（图像生成与结构化错误）
 

@@ -37,10 +37,13 @@ queries it with the provider's own API key:
               entry's optional Admin API ``admin_key``; reports organization
               month-to-date costs and remaining monthly hard spend limit.
               The inference key itself is never sent to these endpoints)
-* anything else (e.g. Xiaomi MiMo, which has no key-based usage API)
-            → minimal probe using the provider's wire protocol: input "hi",
-              max_tokens=128 for Anthropic Messages or max_output_tokens=128
-              for OpenAI Responses, verifying the key can serve requests
+* anything else (e.g. Xiaomi MiMo, which has no key-based usage API, or
+  OpenAI keys without ``admin_key``) → minimal probe using the provider's
+  wire protocol: input "hi", max_tokens=128 for Anthropic Messages or
+  max_output_tokens=128 for OpenAI Responses, verifying the key can serve
+  requests. ``flexgate usage`` skips these probe-only keys by default
+  (``include_probe=False``) and only probes them with ``--force``;
+  ``flexgate status`` and ``include_probe=True`` still probe them.
 
 Alongside the human-readable ``lines``, every adapter fills a normalized
 ``QuotaInfo`` (plan name + 5-hour/weekly ``WindowQuota`` with remaining
@@ -737,7 +740,30 @@ def _key_has_adapter(provider: ProviderConfig, entry: ApiKey) -> bool:
     return adapter is not None
 
 
-def _owner_plan(config: GatewayConfig) -> tuple[dict[str, list[int]], dict[str, list[str]]]:
+def _selected_indices(
+    config: GatewayConfig,
+    provider: str | None = None,
+    key_note: str | None = None,
+    include_probe: bool = True,
+) -> dict[str, set[int]]:
+    """Indices eligible to query per in-scope provider, before deduplication."""
+    selected: dict[str, set[int]] = {}
+    for name, prov in config.providers.items():
+        if provider is not None and name != provider:
+            continue
+        selected[name] = {
+            index
+            for index, entry in enumerate(prov.api_keys)
+            if (key_note is None or entry.note == key_note)
+            and (include_probe or _key_has_adapter(prov, entry))
+        }
+    return selected
+
+
+def _owner_plan(
+    config: GatewayConfig,
+    selected: dict[str, set[int]] | None = None,
+) -> tuple[dict[str, list[int]], dict[str, list[str]]]:
     """Give every key exactly one reporting provider.
 
     The same key is often listed under two providers — a native Responses
@@ -747,14 +773,22 @@ def _owner_plan(config: GatewayConfig) -> tuple[dict[str, list[int]], dict[str, 
     provider with a usage adapter beats a probe-only one, an Anthropic-wire
     provider beats a Responses-wire one, then config order decides.
 
+    When ``selected`` is given, deduplication is scoped to those providers and
+    key indices only, so an explicitly selected provider/key is never dropped
+    because an unselected provider owns the same key elsewhere.
+
     Returns ``(owned, duplicates)``: the key indices each provider must query,
     and for every provider the names of the providers already reporting the
     keys it does not own.
     """
+    names = [name for name in config.providers if selected is None or name in selected]
     order = {name: i for i, name in enumerate(config.providers)}
     candidates: dict[str, list[tuple[tuple, str, int]]] = {}
-    for name, provider in config.providers.items():
+    for name in names:
+        provider = config.providers[name]
         for index, entry in enumerate(provider.api_keys):
+            if selected is not None and index not in selected[name]:
+                continue
             if is_placeholder_key(entry.key):
                 continue  # local config state, never queried and never deduped
             priority = (
@@ -770,10 +804,13 @@ def _owner_plan(config: GatewayConfig) -> tuple[dict[str, list[int]], dict[str, 
         entries.sort()
         owner[key] = (entries[0][1], entries[0][2])
 
-    owned: dict[str, list[int]] = {name: [] for name in config.providers}
+    owned: dict[str, list[int]] = {name: [] for name in names}
     covered: dict[str, set[str]] = {}
-    for name, provider in config.providers.items():
+    for name in names:
+        provider = config.providers[name]
         for index, entry in enumerate(provider.api_keys):
+            if selected is not None and index not in selected[name]:
+                continue
             if is_placeholder_key(entry.key):
                 owned[name].append(index)
                 continue
@@ -786,9 +823,38 @@ def _owner_plan(config: GatewayConfig) -> tuple[dict[str, list[int]], dict[str, 
     return owned, duplicates
 
 
-def duplicate_providers(config: GatewayConfig) -> dict[str, list[str]]:
+def duplicate_providers(
+    config: GatewayConfig,
+    *,
+    provider: str | None = None,
+    key_note: str | None = None,
+    include_probe: bool = True,
+) -> dict[str, list[str]]:
     """Providers whose keys are (partly) reported under another provider."""
-    return _owner_plan(config)[1]
+    selected = _selected_indices(config, provider, key_note, include_probe)
+    return _owner_plan(config, selected)[1]
+
+
+def no_api_providers(
+    config: GatewayConfig,
+    *,
+    provider: str | None = None,
+    key_note: str | None = None,
+    include_probe: bool = True,
+) -> list[str]:
+    """In-scope providers omitted because none of their matching keys has a
+    usage API adapter (only relevant when ``include_probe`` is off)."""
+    if include_probe:
+        return []
+    selected = _selected_indices(config, provider, key_note, include_probe)
+    owned, duplicates = _owner_plan(config, selected)
+    names: list[str] = []
+    for name, prov in config.providers.items():
+        if name not in selected or owned.get(name) or name in duplicates:
+            continue
+        if any(key_note is None or entry.note == key_note for entry in prov.api_keys):
+            names.append(name)
+    return names
 
 
 async def _probe_chat(
@@ -947,13 +1013,21 @@ async def _check_key_cached(
 
 
 async def check_all_usage(
-    config: GatewayConfig, timeout: float = 15.0, force: bool = False
+    config: GatewayConfig,
+    timeout: float = 15.0,
+    force: bool = False,
+    *,
+    include_probe: bool = True,
+    provider: str | None = None,
+    key_note: str | None = None,
 ) -> dict[str, list[UsageResult]]:
-    """Query usage for every key of every provider, concurrently.
+    """Query usage for matching keys concurrently.
 
-    A key listed under several providers is queried once and reported under a
-    single owner (see ``_owner_plan``); a provider whose every key is owned
-    elsewhere is left out of the result entirely.
+    `provider` / `key_note` narrow the query to one provider and/or the keys
+    with a given note; deduplication (`_owner_plan`) runs within that scope.
+    When `include_probe` is False, keys without a usage API adapter are skipped
+    rather than probed. A provider left with no indices is left out of the
+    result entirely.
 
     Keys whose previous check hard-failed are served from the failure cache
     (marked `skipped`) unless `force` is set; the cache is updated afterwards.
@@ -961,7 +1035,8 @@ async def check_all_usage(
     results: dict[str, list[UsageResult]] = {}
     cache = _load_fail_cache()
     view: dict[str, dict] = {} if force else cache
-    owned, _duplicates = _owner_plan(config)
+    selected = _selected_indices(config, provider, key_note, include_probe)
+    owned, _duplicates = _owner_plan(config, selected)
     async with httpx.AsyncClient() as client:
         tasks = []
         refs: list[tuple[str, int]] = []
@@ -988,9 +1063,18 @@ async def check_all_usage(
 
 
 def run_usage_check(
-    config: GatewayConfig, timeout: float = 15.0, force: bool = False
+    config: GatewayConfig,
+    timeout: float = 15.0,
+    force: bool = False,
+    *,
+    include_probe: bool = True,
+    provider: str | None = None,
+    key_note: str | None = None,
 ) -> dict[str, list[UsageResult]]:
-    return asyncio.run(check_all_usage(config, timeout, force=force))
+    return asyncio.run(check_all_usage(
+        config, timeout, force=force, include_probe=include_probe,
+        provider=provider, key_note=key_note,
+    ))
 
 
 def result_to_dict(result: UsageResult, *, verbose: bool = False, now: float | None = None) -> dict:
