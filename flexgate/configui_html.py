@@ -77,6 +77,23 @@ pre.log{background:var(--log-bg);color:var(--log-text);padding:14px;border-radiu
 table.kv{border-collapse:collapse;width:100%;font-size:13px}
 table.kv td{padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-all}
 table.kv td:first-child{color:var(--muted);width:190px}
+@media (max-width:760px){
+  header{flex-wrap:wrap;padding:12px 12px;gap:8px}
+  .brand{font-size:16px}
+  .brand small{display:none}
+  main{padding:12px 10px 50px}
+  nav.tabs{padding:8px 10px 0;overflow-x:auto;white-space:nowrap}
+  nav.tabs button{padding:8px 10px}
+  .provider-grid{grid-template-columns:1fr}
+  .route-row{grid-template-columns:1fr;gap:6px;padding:10px}
+  .route-row .idx{text-align:left}
+  .route-row .acts{justify-content:flex-end}
+  .tier-row{grid-template-columns:1fr;gap:6px;padding:12px 0}
+  .modal{padding:14px}
+  #toast{left:10px;right:10px;bottom:10px}
+  .toast{max-width:none}
+  table.kv td:first-child{width:110px}
+}
 </style>
 </head>
 <body>
