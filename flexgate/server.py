@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from flexgate.config import GatewayConfig, load_config
+from flexgate.configui import configui_routes
 from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_pool_request, handle_request
@@ -230,6 +231,7 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
         Route("/v1/responses", responses, methods=["POST"]),
         Route("/v1/images/generations", images_generate, methods=["POST"]),
         Route("/v1/images/edits", images_edits, methods=["POST"]),
+        *configui_routes(config_path),
         # Catch-all last: structured, reasoned errors for anything unsupported.
         Route(
             "/{path:path}",
@@ -250,7 +252,10 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
                 app.state.config = new_config
                 logger.info("Config reloaded via SIGUSR1")
 
-        signal.signal(signal.SIGUSR1, _handle_sigusr1)
+        # SIGUSR1 does not exist on Windows; the config file watcher handles
+        # reloads there instead.
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, _handle_sigusr1)
         try:
             yield
         finally:

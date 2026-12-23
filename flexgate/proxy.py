@@ -102,6 +102,28 @@ def _normalize_effort_for_model(body_json: dict, model: str, wire: str = "anthro
 # same request with the provider's next fallback key, if any.
 FALLBACK_STATUSES = {401, 402, 403, 429, 500, 502, 503, 529}
 
+# Claude Code encodes "use the 1M context window" as a ``[1m]`` suffix on
+# the model name, strips it before sending, and adds this beta header.  Apply
+# the same convention when a route's ``model`` override carries the suffix
+# (the web UI offers ``<model>[1M]`` variants from "Fetch models"): upstream
+# providers that reject the literal suffix (MiniMax, Xiaomi) then work too.
+CONTEXT_1M_BETA = "context-1m-2025-08-07"
+
+
+def _strip_1m_suffix(model: str) -> tuple[str, bool]:
+    if isinstance(model, str) and model.lower().endswith("[1m]"):
+        return model[:-4], True
+    return model, False
+
+
+def _with_1m_beta(incoming_headers: dict[str, str]) -> dict[str, str]:
+    headers = dict(incoming_headers)
+    parts = [p.strip() for p in (headers.get("anthropic-beta") or "").split(",") if p.strip()]
+    if CONTEXT_1M_BETA not in parts:
+        parts.append(CONTEXT_1M_BETA)
+    headers["anthropic-beta"] = ",".join(parts)
+    return headers
+
 
 def _mask_key(key: str) -> str:
     if len(key) <= 8:
@@ -182,6 +204,13 @@ async def handle_request(
         body_json["model"] = model_override
 
     model = body_json.get("model", "")
+    if provider.wire == "anthropic":
+        model, wants_1m = _strip_1m_suffix(model)
+        if wants_1m:
+            body_json["model"] = model
+            incoming_headers = _with_1m_beta(incoming_headers)
+            logger.info("Model %s uses the 1M context suffix: sending %s + beta %s",
+                        model_override or model, model, CONTEXT_1M_BETA)
     _normalize_effort_for_model(body_json, model, provider.wire)
     if provider.wire == "responses":
         # Responses wire: passthrough of the OpenAI Responses body; image
@@ -402,20 +431,26 @@ async def handle_pool_request(
         # Per-candidate body copy so model rewrite, effort mapping, and image
         # stripping don't leak across fallbacks.
         cand_body_json = copy.deepcopy(body_json)
-        cand_body_json["model"] = cand.model
-        _normalize_effort_for_model(cand_body_json, cand.model, provider.wire)
+        effective_model = cand.model
+        cand_headers = incoming_headers
+        if provider.wire == "anthropic":
+            effective_model, wants_1m = _strip_1m_suffix(cand.model)
+            if wants_1m:
+                cand_headers = _with_1m_beta(incoming_headers)
+        cand_body_json["model"] = effective_model
+        _normalize_effort_for_model(cand_body_json, effective_model, provider.wire)
         if provider.wire == "responses":
             url = f"{provider.base_url}/responses"
             strip_images = False
         else:
             url = f"{provider.base_url}/v1/messages"
-            strip_images = has_images and not _model_supports_multimodal(cand.model)
+            strip_images = has_images and not _model_supports_multimodal(effective_model)
             if strip_images:
                 _strip_images_from_request(cand_body_json)
-                logger.info("Pool %s: stripped image content for non-multimodal target %s", route.pattern.pattern, cand.model)
+                logger.info("Pool %s: stripped image content for non-multimodal target %s", route.pattern.pattern, effective_model)
 
         payload = json.dumps(cand_body_json, ensure_ascii=False).encode()
-        headers = _build_upstream_headers(incoming_headers, entry.key, provider.wire)
+        headers = _build_upstream_headers(cand_headers, entry.key, provider.wire)
 
         if is_stream:
             def _make_done(c: PoolCandidate):
@@ -482,6 +517,9 @@ async def _regular_proxy(
     if resp.status_code in FALLBACK_STATUSES:
         return _upstream_error(resp), True, None
 
+    if resp.status_code >= 400:
+        logger.warning("Provider %s returned HTTP %s: %s", provider_name, resp.status_code, resp.text[:500])
+
     try:
         data = resp.json()
     except Exception:
@@ -523,6 +561,7 @@ async def _stream_proxy(
 
     if upstream.status_code != 200:
         error_body = await upstream.aread()
+        logger.warning("Provider %s returned HTTP %s: %s", provider_name, upstream.status_code, error_body.decode(errors="replace")[:500])
         await upstream.aclose()
         try:
             data = json.loads(error_body)

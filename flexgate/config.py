@@ -430,7 +430,7 @@ def load_config(path: str | None = None) -> GatewayConfig:
     if path is None:
         path = get_default_config_path()
 
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f)
 
     if not isinstance(raw, dict):
@@ -629,7 +629,7 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
             })
         data["schedule"] = schedule_data
 
-    with open(path, "w", opener=private_opener) as f:
+    with open(path, "w", encoding="utf-8", opener=private_opener) as f:
         yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
 
