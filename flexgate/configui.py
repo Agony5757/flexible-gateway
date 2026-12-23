@@ -196,32 +196,33 @@ def _apply_claude_context_sync(raw: dict) -> dict:
     return {"changed": True, "changes": changes, "backup": backup}
 
 
-def _set_claude_env_var(key: str, value: str | None) -> dict:
-    """Set (or remove when empty/None) one env key in ~/.claude/settings.json."""
+def _set_claude_env_vars(updates: dict[str, str | None]) -> dict:
+    """Set/remove several env keys in ~/.claude/settings.json in one write."""
     settings_path = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
-    result: dict = {"changed": False}
+    result: dict = {"changed": False, "changes": {}}
     if not os.path.exists(settings_path):
         return result
     try:
         with open(settings_path, encoding="utf-8") as f:
             data = json.load(f)
     except Exception as exc:
-        return {"changed": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"changed": False, "changes": {}, "error": f"{type(exc).__name__}: {exc}"}
     env = data.get("env")
     if not isinstance(env, dict):
         env = {}
         data["env"] = env
-    value = str(value).strip() if value is not None else ""
-    if value:
-        if env.get(key) == value:
-            return result
-        env[key] = value
-        new_value: str | None = value
-    else:
-        if key not in env:
-            return result
-        env.pop(key, None)
-        new_value = None
+    changes: dict[str, str | None] = {}
+    for key, value in updates.items():
+        normalized = str(value).strip() if value is not None else ""
+        if normalized:
+            if env.get(key) != normalized:
+                env[key] = normalized
+                changes[key] = normalized
+        elif key in env:
+            env.pop(key, None)
+            changes[key] = None
+    if not changes:
+        return result
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     backup = f"{settings_path}.bak.{ts}"
     suffix = 1
@@ -234,8 +235,12 @@ def _set_claude_env_var(key: str, value: str | None) -> dict:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.write("\n")
     except Exception as exc:
-        return {"changed": False, "error": f"{type(exc).__name__}: {exc}"}
-    return {"changed": True, "key": key, "value": new_value, "backup": backup}
+        return {"changed": False, "changes": {}, "error": f"{type(exc).__name__}: {exc}"}
+    return {"changed": True, "changes": changes, "backup": backup}
+
+
+def _set_claude_env_var(key: str, value: str | None) -> dict:
+    return _set_claude_env_vars({key: value})
 
 
 def _apply_subagent_payload(body: dict) -> dict | None:
@@ -243,7 +248,17 @@ def _apply_subagent_payload(body: dict) -> dict | None:
         return None
     raw = body.get("subagent_model")
     value = str(raw).strip() if raw is not None else ""
-    return _set_claude_env_var("CLAUDE_CODE_SUBAGENT_MODEL", value or None)
+    if value:
+        updates = {
+            "CLAUDE_CODE_SUBAGENT_MODEL": value,
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+        }
+    else:
+        updates = {
+            "CLAUDE_CODE_SUBAGENT_MODEL": None,
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": None,
+        }
+    return _set_claude_env_vars(updates)
 
 
 def _claude_summary() -> dict:
@@ -260,6 +275,7 @@ def _claude_summary() -> dict:
             "token_set": bool(env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")),
             "model": data.get("model", ""),
             "subagent": env.get("CLAUDE_CODE_SUBAGENT_MODEL", ""),
+            "subagent_force": bool(env.get("CLAUDE_CODE_SUBAGENT_MODEL_FORCE")),
             "tiers": {
                 "fable": env.get("ANTHROPIC_DEFAULT_FABLE_MODEL", ""),
                 "opus": env.get("ANTHROPIC_DEFAULT_OPUS_MODEL", ""),

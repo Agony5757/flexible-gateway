@@ -236,6 +236,7 @@ class ClaudeContextSyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_state_reports_subagent_model(self) -> None:
         state = (await self.client.get("/config/api/state")).json()
         self.assertEqual(state["claude_file"]["subagent"], "claude-fable-5-1")
+        self.assertFalse(state["claude_file"]["subagent_force"])
 
     async def test_save_sets_and_removes_subagent_model(self) -> None:
         state = (await self.client.get("/config/api/state")).json()
@@ -247,15 +248,19 @@ class ClaudeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(resp.json()["subagent_sync"]["changed"])
         env = self._read_settings()["env"]
         self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-haiku-4-5[1m]")
+        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1")
 
         state2 = (await self.client.get("/config/api/state")).json()
         self.assertEqual(state2["claude_file"]["subagent"], "claude-haiku-4-5[1m]")
+        self.assertTrue(state2["claude_file"]["subagent_force"])
         payload2 = _ui_payload(state2)
         payload2["subagent_model"] = ""
         resp2 = await self.client.post("/config/api/save", json=payload2)
         self.assertEqual(resp2.status_code, 200)
         self.assertTrue(resp2.json()["subagent_sync"]["changed"])
-        self.assertNotIn("CLAUDE_CODE_SUBAGENT_MODEL", self._read_settings()["env"])
+        env2 = self._read_settings()["env"]
+        self.assertNotIn("CLAUDE_CODE_SUBAGENT_MODEL", env2)
+        self.assertNotIn("CLAUDE_CODE_SUBAGENT_MODEL_FORCE", env2)
 
 
 class ModelVariantTests(unittest.TestCase):

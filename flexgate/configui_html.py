@@ -295,7 +295,7 @@ const I18N = {
     label_haiku_model: 'Haiku 模型',
     label_timeout: 'API 超时 (ms)',
     label_subagent_model: 'Subagent 模型',
-    subagent_hint_html: 'Claude Code 的 Agent/Task 子代理使用的模型（写入 <code>~/.claude/settings.json</code> 的 <code>CLAUDE_CODE_SUBAGENT_MODEL</code>）。选好后点下方「保存并写入 Claude Code 设置」生效；选「跟随默认」则删除该 env，由 Claude Code 自身决定。',
+    subagent_hint_html: 'Claude Code 的 Agent/Task 子代理使用的模型（写入 <code>~/.claude/settings.json</code> 的 <code>CLAUDE_CODE_SUBAGENT_MODEL</code>，并自动设置 <code>CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1</code>，强制所有 subagent 都走这个档位，不被子代理定义里的 model 覆盖）。选好后点下方「保存并写入 Claude Code 设置」生效；选「跟随默认」会同时移除这两个 env。',
     subagent_default_option: '跟随默认（不设置）',
     subagent_tier_option: '{0} → {1}',
     subagent_not_set: '未单独设置',
@@ -420,7 +420,7 @@ const I18N = {
     label_haiku_model: 'Haiku model',
     label_timeout: 'API timeout (ms)',
     label_subagent_model: 'Subagent model',
-    subagent_hint_html: 'Model used by Claude Code Agent/Task subagents (written to <code>CLAUDE_CODE_SUBAGENT_MODEL</code> in <code>~/.claude/settings.json</code>). Pick one and click “Save &amp; write Claude Code settings”; choosing “Follow default” removes the env key and leaves it to Claude Code.',
+    subagent_hint_html: 'Model used by Claude Code Agent/Task subagents (written to <code>CLAUDE_CODE_SUBAGENT_MODEL</code> in <code>~/.claude/settings.json</code> together with <code>CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1</code>, so every subagent uses this tier and per-agent model overrides are ignored). Pick one and click “Save &amp; write Claude Code settings”; choosing “Follow default” removes both env keys and leaves it to Claude Code.',
     subagent_default_option: 'Follow default (unset)',
     subagent_tier_option: '{0} → {1}',
     subagent_not_set: 'not configured',
@@ -1063,7 +1063,7 @@ function renderClaude() {
   kv('ANTHROPIC_BASE_URL', cf.base_url || t('kv_empty'));
   kv('ANTHROPIC_AUTH_TOKEN', cf.token_set ? t('kv_set') : t('kv_unset'));
   kv(t('kv_default_model'), cf.model || t('kv_unset'));
-  kv('CLAUDE_CODE_SUBAGENT_MODEL', cf.subagent || t('kv_unset'));
+  kv('CLAUDE_CODE_SUBAGENT_MODEL', (cf.subagent || t('kv_unset')) + (cf.subagent_force ? '  [FORCE]' : ''));
   const tiers = cf.tiers || {};
   const names = cf.tier_names || {};
   for (const tr of ['fable', 'opus', 'sonnet', 'haiku']) {
