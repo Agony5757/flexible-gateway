@@ -90,8 +90,8 @@ table.kv td:first-child{color:var(--muted);width:190px}
   .route-row .acts{justify-content:flex-end}
   .tier-row{grid-template-columns:1fr;gap:6px;padding:12px 0}
   .modal{padding:14px}
-  #toast{left:10px;right:10px;bottom:10px}
-  .toast{max-width:none}
+  #toast{left:10px;right:10px;top:8px;bottom:auto;z-index:200}
+  .toast{max-width:none;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.35)}
   table.kv td:first-child{width:110px}
 }
 </style>
@@ -156,6 +156,10 @@ table.kv td:first-child{color:var(--muted);width:190px}
         <label class="field" style="flex:1"><span data-i18n="label_haiku_model">Haiku 模型</span><input type="text" id="cs-haiku"></label>
         <label class="field" style="flex:1"><span data-i18n="label_timeout">API 超时 (ms)</span><input type="number" id="cs-timeout"></label>
       </div>
+      <div class="row">
+        <label class="field" style="flex:1"><span data-i18n="label_subagent_model">Subagent 模型</span><select id="cs-subagent"></select></label>
+      </div>
+      <div class="hint" data-i18n-html="subagent_hint_html">Claude Code 的 Agent/Task 子代理使用的模型（写入 <code>~/.claude/settings.json</code> 的 <code>CLAUDE_CODE_SUBAGENT_MODEL</code>）。选好后点下方「保存并写入 Claude Code 设置」生效；选「跟随默认」则删除该 env，由 Claude Code 自身决定。</div>
       <div class="row">
         <button id="apply-claude-btn" class="primary" data-i18n="apply_claude_btn">保存并写入 Claude Code 设置</button>
         <span class="hint" id="apply-result"></span>
@@ -290,6 +294,15 @@ const I18N = {
     label_sonnet_model: 'Sonnet 模型',
     label_haiku_model: 'Haiku 模型',
     label_timeout: 'API 超时 (ms)',
+    label_subagent_model: 'Subagent 模型',
+    subagent_hint_html: 'Claude Code 的 Agent/Task 子代理使用的模型（写入 <code>~/.claude/settings.json</code> 的 <code>CLAUDE_CODE_SUBAGENT_MODEL</code>）。选好后点下方「保存并写入 Claude Code 设置」生效；选「跟随默认」则删除该 env，由 Claude Code 自身决定。',
+    subagent_default_option: '跟随默认（不设置）',
+    subagent_tier_option: '{0} → {1}',
+    subagent_not_set: '未单独设置',
+    subagent_custom_suffix: '（自定义）',
+    save_failed_alert: '保存失败：{0}',
+    saving_status: '正在保存…',
+    saved_status: '已保存并生效',
     apply_claude_btn: '保存并写入 Claude Code 设置',
     claude_bottom_hint_html: '提示：Fable 档位的 model 设置（<code>ANTHROPIC_DEFAULT_FABLE_MODEL</code> 等）由本机已有配置保留；这里只管理 opus / sonnet / haiku 三个档位。',
     kv_status: '状态',
@@ -406,6 +419,15 @@ const I18N = {
     label_sonnet_model: 'Sonnet model',
     label_haiku_model: 'Haiku model',
     label_timeout: 'API timeout (ms)',
+    label_subagent_model: 'Subagent model',
+    subagent_hint_html: 'Model used by Claude Code Agent/Task subagents (written to <code>CLAUDE_CODE_SUBAGENT_MODEL</code> in <code>~/.claude/settings.json</code>). Pick one and click “Save &amp; write Claude Code settings”; choosing “Follow default” removes the env key and leaves it to Claude Code.',
+    subagent_default_option: 'Follow default (unset)',
+    subagent_tier_option: '{0} → {1}',
+    subagent_not_set: 'not configured',
+    subagent_custom_suffix: ' (custom)',
+    save_failed_alert: 'Save failed: {0}',
+    saving_status: 'Saving…',
+    saved_status: 'Saved and applied',
     apply_claude_btn: 'Save & write Claude Code settings',
     claude_bottom_hint_html: 'Note: the Fable tier settings (e.g. <code>ANTHROPIC_DEFAULT_FABLE_MODEL</code>) stay as already configured on this machine; this section only manages the opus / sonnet / haiku tiers.',
     kv_status: 'Status',
@@ -457,12 +479,24 @@ function el(tag, cls, text) {
 function toast(msg, type) {
   const node = el('div', 'toast' + (type ? ' ' + type : ''), msg);
   $('#toast').appendChild(node);
-  setTimeout(() => node.remove(), type === 'err' ? 7000 : 3500);
+  setTimeout(() => node.remove(), type === 'err' ? 8000 : 5000);
 }
 function setDirty(v) {
   dirty = v;
   $('#save-btn').disabled = !dirty;
-  $('#dirty-indicator').textContent = dirty ? t('dirty') : '';
+  const ind = $('#dirty-indicator');
+  if (dirty) {
+    ind.textContent = t('dirty');
+    ind.style.color = 'var(--warn)';
+  } else {
+    ind.textContent = '';
+    ind.style.color = '';
+  }
+}
+function setSaveStatus(text, color) {
+  const ind = $('#dirty-indicator');
+  ind.textContent = text || '';
+  ind.style.color = color || '';
 }
 function markDirty() { setDirty(true); }
 
@@ -706,6 +740,12 @@ const TIERS = [
   { key: 'sonnet', labelKey: 'tier_sonnet', descKey: 'tier_sonnet_desc', pattern: '(?i)^claude-sonnet', test: 'claude-sonnet-4-6' },
   { key: 'haiku', labelKey: 'tier_haiku', descKey: 'tier_haiku_desc', pattern: '(?i)^claude-haiku', test: 'claude-haiku-4-5' }
 ];
+const SUBAGENT_TRIGGER = {
+  fable: 'claude-fable-5-1',
+  opus: 'claude-opus-4-7',
+  sonnet: 'claude-sonnet-4-6',
+  haiku: 'claude-haiku-4-5'
+};
 
 function regexMatches(pattern, text) {
   let src = pattern.trim();
@@ -984,6 +1024,32 @@ function renderClaude() {
   $('#cs-timeout').value = cs.api_timeout_ms || 3000000;
 
   const cf = state.claude_file || {};
+  const subSel = $('#cs-subagent');
+  if (subSel) {
+    subSel.textContent = '';
+    const curSub = cf.subagent || '';
+    const defOpt = el('option', '', t('subagent_default_option'));
+    defOpt.value = '';
+    if (!curSub) defOpt.selected = true;
+    subSel.appendChild(defOpt);
+    for (const tier of TIERS) {
+      const rt = state.routes.find(r => r.pattern === tier.pattern);
+      const base = SUBAGENT_TRIGGER[tier.key];
+      let trigger = base;
+      if (rt && rt.model && rt.model.toLowerCase().endsWith('[1m]')) trigger = base + '[1m]';
+      const target = rt ? (rt.provider + ' / ' + (rt.model || '?')) : t('subagent_not_set');
+      const opt = el('option', '', t('subagent_tier_option', t(tier.labelKey), target));
+      opt.value = trigger;
+      if (trigger === curSub) opt.selected = true;
+      subSel.appendChild(opt);
+    }
+    if (curSub && !Array.from(subSel.options).some(o => o.value === curSub)) {
+      const opt = el('option', '', curSub + t('subagent_custom_suffix'));
+      opt.value = curSub;
+      opt.selected = true;
+      subSel.appendChild(opt);
+    }
+  }
   $('#claude-path').textContent = cf.path || '';
   const tbl = $('#claude-current');
   tbl.textContent = '';
@@ -997,6 +1063,7 @@ function renderClaude() {
   kv('ANTHROPIC_BASE_URL', cf.base_url || t('kv_empty'));
   kv('ANTHROPIC_AUTH_TOKEN', cf.token_set ? t('kv_set') : t('kv_unset'));
   kv(t('kv_default_model'), cf.model || t('kv_unset'));
+  kv('CLAUDE_CODE_SUBAGENT_MODEL', cf.subagent || t('kv_unset'));
   const tiers = cf.tiers || {};
   const names = cf.tier_names || {};
   for (const tr of ['fable', 'opus', 'sonnet', 'haiku']) {
@@ -1028,19 +1095,23 @@ async function saveConfig() {
       default_sonnet_model: $('#cs-sonnet').value.trim(),
       default_haiku_model: $('#cs-haiku').value.trim(),
       api_timeout_ms: Number($('#cs-timeout').value)
-    }
+    },
+    subagent_model: $('#cs-subagent') ? $('#cs-subagent').value : ''
   };
   const data = await api('/config/api/save', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   });
-  await loadState();
+  try { await loadState(); } catch (e) { setDirty(false); }
   let msg = t('toast_saved') + (data.backup ? t('backup_suffix', data.backup) : '');
   const sync = data.claude_sync || {};
   if (sync.changed) msg += ' · ' + t('toast_1m_synced', Object.keys(sync.changes || {}).length);
   if (sync.error) msg += ' · ' + t('toast_1m_sync_error', sync.error);
-  toast(msg, sync.error ? 'err' : 'ok');
+  const subErr = data.subagent_sync && data.subagent_sync.error;
+  const failed = !!(sync.error || subErr);
+  toast(msg + (subErr ? ' · ' + subErr : ''), failed ? 'err' : 'ok');
+  setSaveStatus(failed ? ('⚠ ' + t('toast_saved') + ' (' + (sync.error || subErr) + ')') : ('✓ ' + t('saved_status')), failed ? 'var(--err)' : 'var(--ok)');
   return data;
 }
 
@@ -1053,12 +1124,13 @@ async function applyClaude() {
     const data = await api('/config/api/apply-claude', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}'
+      body: JSON.stringify({ subagent_model: $('#cs-subagent') ? $('#cs-subagent').value : '' })
     });
     out.textContent = t('apply_written', data.settings_file) + (data.backup ? t('backup_suffix', data.backup) : '');
     out.style.color = 'var(--ok)';
     toast(t('toast_claude_written'), 'ok');
     await loadState();
+    setSaveStatus('✓ ' + t('toast_claude_written'), 'var(--ok)');
   } catch (e) {
     out.textContent = '✗ ' + e.message;
     out.style.color = 'var(--err)';
@@ -1114,12 +1186,19 @@ function bindEvents() {
   $('#add-route-btn').onclick = addRoute;
   $('#save-btn').onclick = async () => {
     $('#save-btn').disabled = true;
+    setSaveStatus(t('saving_status'), 'var(--muted)');
     try { await saveConfig(); }
-    catch (e) { toast(e.message, 'err'); $('#save-btn').disabled = !dirty; }
+    catch (e) {
+      toast(e.message, 'err');
+      setSaveStatus('✗ ' + e.message, 'var(--err)');
+      $('#save-btn').disabled = !dirty;
+      try { window.alert(t('save_failed_alert', e.message)); } catch (_) {}
+    }
   };
   for (const id of ['cs-opus', 'cs-sonnet', 'cs-haiku', 'cs-timeout']) {
     $('#' + id).addEventListener('input', markDirty);
   }
+  if ($('#cs-subagent')) $('#cs-subagent').addEventListener('change', markDirty);
   $('#apply-claude-btn').onclick = applyClaude;
   $('#refresh-log-btn').onclick = loadLogs;
   window.addEventListener('beforeunload', e => {

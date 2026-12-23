@@ -196,6 +196,56 @@ def _apply_claude_context_sync(raw: dict) -> dict:
     return {"changed": True, "changes": changes, "backup": backup}
 
 
+def _set_claude_env_var(key: str, value: str | None) -> dict:
+    """Set (or remove when empty/None) one env key in ~/.claude/settings.json."""
+    settings_path = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+    result: dict = {"changed": False}
+    if not os.path.exists(settings_path):
+        return result
+    try:
+        with open(settings_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        return {"changed": False, "error": f"{type(exc).__name__}: {exc}"}
+    env = data.get("env")
+    if not isinstance(env, dict):
+        env = {}
+        data["env"] = env
+    value = str(value).strip() if value is not None else ""
+    if value:
+        if env.get(key) == value:
+            return result
+        env[key] = value
+        new_value: str | None = value
+    else:
+        if key not in env:
+            return result
+        env.pop(key, None)
+        new_value = None
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup = f"{settings_path}.bak.{ts}"
+    suffix = 1
+    while os.path.exists(backup):
+        backup = f"{settings_path}.bak.{ts}.{suffix}"
+        suffix += 1
+    try:
+        shutil.copy2(settings_path, backup)
+        with open(settings_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+    except Exception as exc:
+        return {"changed": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"changed": True, "key": key, "value": new_value, "backup": backup}
+
+
+def _apply_subagent_payload(body: dict) -> dict | None:
+    if not isinstance(body, dict) or "subagent_model" not in body:
+        return None
+    raw = body.get("subagent_model")
+    value = str(raw).strip() if raw is not None else ""
+    return _set_claude_env_var("CLAUDE_CODE_SUBAGENT_MODEL", value or None)
+
+
 def _claude_summary() -> dict:
     path = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
     out: dict = {"path": path, "exists": os.path.exists(path)}
@@ -209,6 +259,7 @@ def _claude_summary() -> dict:
             "base_url": env.get("ANTHROPIC_BASE_URL", ""),
             "token_set": bool(env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")),
             "model": data.get("model", ""),
+            "subagent": env.get("CLAUDE_CODE_SUBAGENT_MODEL", ""),
             "tiers": {
                 "fable": env.get("ANTHROPIC_DEFAULT_FABLE_MODEL", ""),
                 "opus": env.get("ANTHROPIC_DEFAULT_OPUS_MODEL", ""),
@@ -615,6 +666,9 @@ def configui_routes(config_path: str | None) -> list[Route]:
                 except OSError:
                     pass
 
+        subagent_sync = _apply_subagent_payload(body)
+        if isinstance(subagent_sync, dict) and subagent_sync.get("error"):
+            logger.warning("Claude Code subagent update failed: %s", subagent_sync["error"])
         claude_sync = _apply_claude_context_sync(new_raw)
         if claude_sync.get("error"):
             logger.warning("Claude Code settings sync skipped: %s", claude_sync["error"])
@@ -633,6 +687,7 @@ def configui_routes(config_path: str | None) -> list[Route]:
             "message": "已保存并生效",
             "backup": backup,
             "claude_sync": claude_sync,
+            "subagent_sync": subagent_sync,
         })
 
     async def test(request: Request) -> JSONResponse:
@@ -730,11 +785,24 @@ def configui_routes(config_path: str | None) -> list[Route]:
                 result = settings_apply(path, as_json=True)
         except Exception as exc:
             return _err(request, f"写入 Claude Code 设置失败：{exc}", f"Failed to write Claude Code settings: {exc}", 500)
+        body: dict = {}
+        try:
+            raw_body = await request.body()
+            if raw_body:
+                parsed = json.loads(raw_body)
+                if isinstance(parsed, dict):
+                    body = parsed
+        except Exception:
+            body = {}
+        subagent_sync = _apply_subagent_payload(body)
         try:
             claude_sync = _apply_claude_context_sync(_load_raw(path, _lang(request)))
         except Exception as exc:
             claude_sync = {"changed": False, "changes": {}, "error": str(exc)}
-        return JSONResponse({"ok": True, **result, "claude_sync": claude_sync})
+        payload = {"ok": True, **result, "claude_sync": claude_sync}
+        if subagent_sync is not None:
+            payload["subagent_sync"] = subagent_sync
+        return JSONResponse(payload)
 
     async def fetch_models(request: Request) -> JSONResponse:
         if not (request.headers.get("content-type") or "").lower().startswith("application/json"):

@@ -233,6 +233,30 @@ class ClaudeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env["ANTHROPIC_DEFAULT_FABLE_MODEL"], "claude-fable-5-1")
         self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-fable-5-1")
 
+    async def test_state_reports_subagent_model(self) -> None:
+        state = (await self.client.get("/config/api/state")).json()
+        self.assertEqual(state["claude_file"]["subagent"], "claude-fable-5-1")
+
+    async def test_save_sets_and_removes_subagent_model(self) -> None:
+        state = (await self.client.get("/config/api/state")).json()
+        payload = _ui_payload(state)
+        payload["routes"][3]["model"] = "model-a[1M]"  # haiku 1M
+        payload["subagent_model"] = "claude-haiku-4-5[1m]"
+        resp = await self.client.post("/config/api/save", json=payload)
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()["subagent_sync"]["changed"])
+        env = self._read_settings()["env"]
+        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-haiku-4-5[1m]")
+
+        state2 = (await self.client.get("/config/api/state")).json()
+        self.assertEqual(state2["claude_file"]["subagent"], "claude-haiku-4-5[1m]")
+        payload2 = _ui_payload(state2)
+        payload2["subagent_model"] = ""
+        resp2 = await self.client.post("/config/api/save", json=payload2)
+        self.assertEqual(resp2.status_code, 200)
+        self.assertTrue(resp2.json()["subagent_sync"]["changed"])
+        self.assertNotIn("CLAUDE_CODE_SUBAGENT_MODEL", self._read_settings()["env"])
+
 
 class ModelVariantTests(unittest.TestCase):
     def test_tier_wants_1m_reads_tier_routes(self) -> None:
