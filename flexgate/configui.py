@@ -83,6 +83,119 @@ def _provider_keys(provider_raw: dict) -> list[str]:
     return [e["key"] for e in _provider_key_entries(provider_raw)]
 
 
+# ── Claude Code 1M-context markers ───────────────────────────────────
+# Claude Code reads a ``[1m]`` suffix on its ANTHROPIC_DEFAULT_*_MODEL env
+# values (and strips it before calling the API) to decide the context window
+# it assumes.  The gateway strips the same suffix before calling upstream
+# providers, so when a tier route uses a ``[1M]`` model variant we mirror the
+# marker into ~/.claude/settings.json for the matching tier.
+
+_TIER_ROUTE_PATTERNS = {
+    "fable": r"(?i)^(claude-)?fable",
+    "opus": r"(?i)^claude-opus",
+    "sonnet": r"(?i)^claude-sonnet",
+    "haiku": r"(?i)^claude-haiku",
+}
+_TIER_SETTING_KEYS = {
+    "opus": "default_opus_model",
+    "sonnet": "default_sonnet_model",
+    "haiku": "default_haiku_model",
+}
+_TIER_ENV_KEYS = {
+    "fable": "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+}
+
+
+def _strip_context_suffix(value: str) -> tuple[str, bool]:
+    text = str(value or "").strip()
+    if text.lower().endswith("[1m]"):
+        return text[:-4], True
+    return text, False
+
+
+def _set_context_suffix(value: str, wants_1m: bool) -> str:
+    base, _ = _strip_context_suffix(value)
+    if not base:
+        return value
+    return base + "[1m]" if wants_1m else base
+
+
+def _tier_wants_1m(raw: dict) -> dict[str, bool]:
+    routes = raw.get("routes") if isinstance(raw, dict) else None
+    wants: dict[str, bool] = {}
+    for tier, pattern in _TIER_ROUTE_PATTERNS.items():
+        want = False
+        for route in routes or []:
+            if not isinstance(route, dict):
+                continue
+            if str(route.get("pattern", "")).strip().lower() == pattern.lower():
+                model = str(route.get("model") or "")
+                want = model.strip().lower().endswith("[1m]")
+                break
+        wants[tier] = want
+    return wants
+
+
+def _apply_claude_context_sync(raw: dict) -> dict:
+    """Mirror tier ``[1M]`` choices into Claude Code's settings.json markers."""
+    wants = _tier_wants_1m(raw)
+    settings_path = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+    result: dict = {"changed": False, "changes": {}}
+    if not os.path.exists(settings_path):
+        return result
+    try:
+        with open(settings_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        return {"changed": False, "changes": {}, "error": f"{type(exc).__name__}: {exc}"}
+    env = data.get("env")
+    if not isinstance(env, dict):
+        return result
+    changes: dict[str, str] = {}
+    for tier, env_key in _TIER_ENV_KEYS.items():
+        value = env.get(env_key)
+        if isinstance(value, str) and value.strip():
+            new_value = _set_context_suffix(value, wants[tier])
+            if new_value != value:
+                env[env_key] = new_value
+                changes[env_key] = new_value
+    # Keep these aligned too whenever they reference the same base model.
+    for aux_key in ("CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_MODEL"):
+        value = env.get(aux_key)
+        if not (isinstance(value, str) and value.strip()):
+            continue
+        base, _ = _strip_context_suffix(value)
+        for tier, env_key in _TIER_ENV_KEYS.items():
+            tier_value = env.get(env_key)
+            if not isinstance(tier_value, str) or not tier_value.strip():
+                continue
+            if _strip_context_suffix(tier_value)[0] == base:
+                new_value = _set_context_suffix(value, wants[tier])
+                if new_value != value:
+                    env[aux_key] = new_value
+                    changes[aux_key] = new_value
+                break
+    if not changes:
+        return result
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup = f"{settings_path}.bak.{ts}"
+    suffix = 1
+    while os.path.exists(backup):
+        backup = f"{settings_path}.bak.{ts}.{suffix}"
+        suffix += 1
+    try:
+        shutil.copy2(settings_path, backup)
+        with open(settings_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+    except Exception as exc:
+        return {"changed": False, "changes": {}, "error": f"{type(exc).__name__}: {exc}"}
+    return {"changed": True, "changes": changes, "backup": backup}
+
+
 def _claude_summary() -> dict:
     path = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
     out: dict = {"path": path, "exists": os.path.exists(path)}
@@ -461,6 +574,17 @@ def configui_routes(config_path: str | None) -> list[Route]:
                 cs_out["api_timeout_ms"] = timeout
             new_raw["claude_settings"] = cs_out
 
+        # Sync the [1m] marker on the tier settings with the [1M] model
+        # variants chosen in the routes (Claude Code reads this suffix to
+        # pick its context window; providers never see it).
+        wants_1m = _tier_wants_1m(new_raw)
+        cs_block = new_raw.get("claude_settings")
+        if isinstance(cs_block, dict):
+            for tier, key in _TIER_SETTING_KEYS.items():
+                val = cs_block.get(key)
+                if isinstance(val, str) and val.strip():
+                    cs_block[key] = _set_context_suffix(val, wants_1m[tier])
+
         # ── validate, back up, replace ───────────────────────────────
         directory = os.path.dirname(path) or "."
         os.makedirs(directory, exist_ok=True)
@@ -491,12 +615,25 @@ def configui_routes(config_path: str | None) -> list[Route]:
                 except OSError:
                     pass
 
+        claude_sync = _apply_claude_context_sync(new_raw)
+        if claude_sync.get("error"):
+            logger.warning("Claude Code settings sync skipped: %s", claude_sync["error"])
+        elif claude_sync.get("changed"):
+            logger.info(
+                "Synced Claude Code [1m] context markers: %s",
+                ", ".join(claude_sync.get("changes", {})),
+            )
         try:
             request.app.state.config = cfg
         except Exception:
             pass
         logger.info("Config saved via web UI: %s", path)
-        return JSONResponse({"ok": True, "message": "已保存并生效", "backup": backup})
+        return JSONResponse({
+            "ok": True,
+            "message": "已保存并生效",
+            "backup": backup,
+            "claude_sync": claude_sync,
+        })
 
     async def test(request: Request) -> JSONResponse:
         if not (request.headers.get("content-type") or "").lower().startswith("application/json"):
@@ -593,7 +730,11 @@ def configui_routes(config_path: str | None) -> list[Route]:
                 result = settings_apply(path, as_json=True)
         except Exception as exc:
             return _err(request, f"写入 Claude Code 设置失败：{exc}", f"Failed to write Claude Code settings: {exc}", 500)
-        return JSONResponse({"ok": True, **result})
+        try:
+            claude_sync = _apply_claude_context_sync(_load_raw(path, _lang(request)))
+        except Exception as exc:
+            claude_sync = {"changed": False, "changes": {}, "error": str(exc)}
+        return JSONResponse({"ok": True, **result, "claude_sync": claude_sync})
 
     async def fetch_models(request: Request) -> JSONResponse:
         if not (request.headers.get("content-type") or "").lower().startswith("application/json"):

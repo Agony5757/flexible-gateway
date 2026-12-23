@@ -175,7 +175,7 @@ flexgate service start        # 或前台调试：flexgate run
 - 保存时先用正常配置加载器校验，通过后自动备份 `config.yaml`（保留最近 5 份）并原子替换，约 2 秒热加载生效；校验失败不会改动线上配置
 - 页面仅面向本机（监听 127.0.0.1、无鉴权），不要将 `/config` 暴露到公网
 
-路由 `model` 支持 Claude Code 约定的 `[1M]` 后缀（如 `MiniMax-M4[1M]`）：发往 anthropic 协议上游前会剥离后缀并补上 `context-1m-2025-08-07` beta 头，与 Claude Code 自身行为一致。
+路由 `model` 支持 Claude Code 约定的 `[1M]` 后缀（如 `MiniMax-M4[1M]`）：发往 anthropic 协议上游前会剥离后缀并补上 `context-1m-2025-08-07` beta 头，与 Claude Code 自身行为一致。在 Web UI 保存配置时，还会把档位路由里是否带 `[1M]` 同步为 `~/.claude/settings.json` 对应档位模型名后的 `[1m]` 标记（含 `CLAUDE_CODE_SUBAGENT_MODEL` 等引用同一模型的 env），确保本地 Claude Code 按 1M 上下文窗口处理。
 
 ## 命令参考
 

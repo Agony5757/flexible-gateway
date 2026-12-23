@@ -228,7 +228,7 @@ const I18N = {
     routes_intro_html: '给 Claude Code 的每个档位选好「供应商 + 模型」即可，<b>不需要懂正则</b>。每个档位对应一条独立的内置规则、互不重叠，改哪个都只影响它自己，不会打架。改完点右上角「保存并应用」。',
     tier_card_title: '档位快捷设置',
     tier_card_sub: 'Fable 是默认档；Opus 高质量；Sonnet 均衡；Haiku 快速',
-    routes_hint_html: '点每行右侧「获取模型列表」可从供应商 API 拉取它当前提供的完整模型 ID（自动附带每个模型的 <code>[1M]</code> 后缀变体），再在下拉里选择。部分上游不识别带 <code>[1M]</code> 的名字时，选回不带后缀的 ID 即可。需要手动为某个档位追加专用模型名、或做“同一模型多家互备（池路由）”等高级玩法时，才展开下面的高级设置。',
+    routes_hint_html: '点每行右侧「获取模型列表」可从供应商 API 拉取它当前提供的完整模型 ID（自动附带每个模型的 <code>[1M]</code> 后缀变体），再在下拉里选择。部分上游不识别带 <code>[1M]</code> 的名字时，选回不带后缀的 ID 即可。选中带 <code>[1M]</code> 的模型变体后，保存时会自动给 Claude Code 对应档位的模型名也加上 <code>[1m]</code>，让本地按 1M 上下文处理（这个后缀只给 Claude Code 看，网关发给供应商前会自动剥离）。需要手动为某个档位追加专用模型名、或做“同一模型多家互备（池路由）”等高级玩法时，才展开下面的高级设置。',
     advanced_summary: '高级：自定义路由（正则）— 不懂正则不要改',
     advanced_desc_html: '网关按从上到下的顺序用<b>正则</b>匹配请求里的 model 字段，<b>第一条命中生效</b>；<code>.*</code> 放最后兜底。上面的档位快捷设置会自动修改这里的对应规则。',
     add_route: '+ 添加路由',
@@ -268,7 +268,7 @@ const I18N = {
     toast_models_updated: '已更新 {0} 的模型列表：{1} 个模型',
     claude_current_title: '当前 Claude Code 设置',
     claude_write_title: '网关写入 Claude Code 的默认模型',
-    claude_hint_html: '这些值会写入 <code>~/.claude/settings.json</code> 的 <code>ANTHROPIC_DEFAULT_*_MODEL</code>，需与“模型路由”里的正则匹配（例如 <code>claude-opus-4-7</code> 命中 <code>^claude-opus</code>）。在模型名后加 <code>[1m]</code> 可让 Claude Code 按 1M 上下文处理。',
+    claude_hint_html: '这些值会写入 <code>~/.claude/settings.json</code> 的 <code>ANTHROPIC_DEFAULT_*_MODEL</code>，需与“模型路由”里的正则匹配（例如 <code>claude-opus-4-7</code> 命中 <code>^claude-opus</code>）。在模型名后加 <code>[1m]</code> 可让 Claude Code 按 1M 上下文处理；保存时 <code>[1m]</code> 会根据「模型路由」里所选模型是否带 <code>[1M]</code> 自动同步。',
     label_opus_model: 'Opus 模型',
     label_sonnet_model: 'Sonnet 模型',
     label_haiku_model: 'Haiku 模型',
@@ -294,6 +294,8 @@ const I18N = {
     log_empty: '(暂无日志)',
     log_read_failed: '读取日志失败：{0}',
     toast_saved: '已保存并生效',
+    toast_1m_synced: '已同步 Claude Code 的 1M 上下文标记（{0} 项）',
+    toast_1m_sync_error: '同步 Claude Code 设置失败：{0}',
     server_error: '服务器返回异常 ({0})',
     request_failed: '请求失败 ({0})'
   },
@@ -342,7 +344,7 @@ const I18N = {
     routes_intro_html: 'Pick a provider + model for each Claude Code tier — <b>no regex needed</b>. Each tier has its own built-in, non-overlapping rule, so changing one never conflicts with the others. Click “Save &amp; Apply” when done.',
     tier_card_title: 'Tier shortcuts',
     tier_card_sub: 'Fable = default; Opus = high quality; Sonnet = balanced; Haiku = fast',
-    routes_hint_html: 'Click “Fetch models” on a row to pull the provider\'s current model IDs from its API (each gets an automatic <code>[1M]</code> suffix variant), then pick one from the dropdown. If an upstream rejects the <code>[1M]</code> name, pick the plain ID instead. Only expand the advanced section below for manual regex rules or pooled multi-provider failover.',
+    routes_hint_html: 'Click “Fetch models” on a row to pull the provider\'s current model IDs from its API (each gets an automatic <code>[1M]</code> suffix variant), then pick one from the dropdown. If an upstream rejects the <code>[1M]</code> name, pick the plain ID instead. Choosing a <code>[1M]</code> variant also adds <code>[1m]</code> to the matching Claude Code tier model on save, so Claude Code uses a 1M context window (the suffix is only read by Claude Code and is stripped before calling providers). Only expand the advanced section below for manual regex rules or pooled multi-provider failover.',
     advanced_summary: "Advanced: custom routes (regex) — don't touch if you don't know regex",
     advanced_desc_html: "The gateway matches the request's model field against these <b>regex</b> patterns top to bottom; <b>the first match wins</b>; <code>.*</code> is the last-resort catch-all. The tier shortcuts above edit the matching rules here automatically.",
     add_route: '+ Add route',
@@ -382,7 +384,7 @@ const I18N = {
     toast_models_updated: 'Updated model list for {0}: {1} models',
     claude_current_title: 'Current Claude Code settings',
     claude_write_title: 'Default models written to Claude Code',
-    claude_hint_html: 'These values are written to <code>ANTHROPIC_DEFAULT_*_MODEL</code> in <code>~/.claude/settings.json</code> and must match the rules on the “Routing” tab (e.g. <code>claude-opus-4-7</code> matches <code>^claude-opus</code>). Appending <code>[1m]</code> tells Claude Code to treat the model as 1M context.',
+    claude_hint_html: 'These values are written to <code>ANTHROPIC_DEFAULT_*_MODEL</code> in <code>~/.claude/settings.json</code> and must match the rules on the “Routing” tab (e.g. <code>claude-opus-4-7</code> matches <code>^claude-opus</code>). Appending <code>[1m]</code> tells Claude Code to treat the model as 1M context; on save it is synced automatically from whether the chosen tier model has a <code>[1M]</code> variant.',
     label_opus_model: 'Opus model',
     label_sonnet_model: 'Sonnet model',
     label_haiku_model: 'Haiku model',
@@ -408,6 +410,8 @@ const I18N = {
     log_empty: '(no log yet)',
     log_read_failed: 'Failed to read log: {0}',
     toast_saved: 'Saved and applied',
+    toast_1m_synced: 'Synced Claude Code 1M context markers ({0} items)',
+    toast_1m_sync_error: 'Failed to sync Claude Code settings: {0}',
     server_error: 'Unexpected server response ({0})',
     request_failed: 'Request failed ({0})'
   }
@@ -1015,7 +1019,11 @@ async function saveConfig() {
     body: JSON.stringify(payload)
   });
   await loadState();
-  toast(t('toast_saved') + (data.backup ? t('backup_suffix', data.backup) : ''), 'ok');
+  let msg = t('toast_saved') + (data.backup ? t('backup_suffix', data.backup) : '');
+  const sync = data.claude_sync || {};
+  if (sync.changed) msg += ' · ' + t('toast_1m_synced', Object.keys(sync.changes || {}).length);
+  if (sync.error) msg += ' · ' + t('toast_1m_sync_error', sync.error);
+  toast(msg, sync.error ? 'err' : 'ok');
   return data;
 }
 

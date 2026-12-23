@@ -3,13 +3,20 @@ import os
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import httpx
 import yaml
 from starlette.applications import Starlette
 
 from flexgate.config import ApiKey, ProviderConfig, RouteConfig
-from flexgate.configui import _expand_model_variants, _mask, configui_routes
+from flexgate.configui import (
+    _expand_model_variants,
+    _mask,
+    _set_context_suffix,
+    _tier_wants_1m,
+    configui_routes,
+)
 from flexgate.proxy import _strip_1m_suffix, _with_1m_beta, handle_request
 
 SECRET_KEY = "test-secret-key-1234567890"
@@ -34,7 +41,10 @@ def _write_config(directory: str) -> str:
             "api_timeout_ms": 3000000,
         },
         "routes": [
+            {"pattern": r"(?i)^(claude-)?fable", "provider": "demo", "model": "model-a"},
             {"pattern": "(?i)^claude-opus", "provider": "demo", "model": "model-a"},
+            {"pattern": "(?i)^claude-sonnet", "provider": "demo", "model": "model-a"},
+            {"pattern": "(?i)^claude-haiku", "provider": "demo", "model": "model-a"},
             {"pattern": ".*", "provider": "demo", "model": "model-a"},
         ],
     }
@@ -73,6 +83,10 @@ class ConfigUiApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.path = _write_config(self._tmp.name)
+        self._env_patch = patch.dict(
+            os.environ, {"USERPROFILE": self._tmp.name, "HOME": self._tmp.name}
+        )
+        self._env_patch.start()
         app = Starlette(routes=configui_routes(self.path))
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://local"
@@ -80,6 +94,7 @@ class ConfigUiApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self.client.aclose()
+        self._env_patch.stop()
         self._tmp.cleanup()
 
     async def test_page_served(self) -> None:
@@ -143,7 +158,97 @@ class ConfigUiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Unknown provider", resp.json()["error"])
 
 
+class ClaudeContextSyncTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = _write_config(self._tmp.name)
+        home = self._tmp.name
+        os.makedirs(os.path.join(home, ".claude"), exist_ok=True)
+        self.settings_path = os.path.join(home, ".claude", "settings.json")
+        self.settings = {
+            "env": {
+                "ANTHROPIC_BASE_URL": "http://127.0.0.1:8765",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-7",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6[1m]",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "claude-fable-5-1",
+            },
+            "model": "fable",
+        }
+        with open(self.settings_path, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f)
+        self._env_patch = patch.dict(
+            os.environ, {"USERPROFILE": home, "HOME": home}
+        )
+        self._env_patch.start()
+        app = Starlette(routes=configui_routes(self.path))
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://local"
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.client.aclose()
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def _read_settings(self) -> dict:
+        with open(self.settings_path, encoding="utf-8") as f:
+            return json.load(f)
+
+    async def test_save_syncs_claude_1m_markers_from_tier_routes(self) -> None:
+        state = (await self.client.get("/config/api/state")).json()
+        payload = _ui_payload(state)
+        payload["routes"][0]["model"] = "model-a[1M]"  # fable
+        payload["routes"][1]["model"] = "model-a[1M]"  # opus
+        payload["routes"][2]["model"] = "model-a"      # sonnet (plain)
+        payload["routes"][3]["model"] = "model-a[1M]"  # haiku
+        resp = await self.client.post("/config/api/save", json=payload)
+        self.assertEqual(resp.status_code, 200)
+        sync = resp.json()["claude_sync"]
+        self.assertTrue(sync["changed"])
+        env = self._read_settings()["env"]
+        self.assertEqual(env["ANTHROPIC_DEFAULT_FABLE_MODEL"], "claude-fable-5-1[1m]")
+        self.assertEqual(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-opus-4-7[1m]")
+        self.assertEqual(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "claude-sonnet-4-6")
+        self.assertEqual(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-4-5[1m]")
+        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-fable-5-1[1m]")
+        self.assertTrue(os.path.exists(sync["backup"]))
+        with open(self.path, encoding="utf-8") as f:
+            saved = yaml.safe_load(f)
+        cs = saved["claude_settings"]
+        self.assertTrue(cs["default_opus_model"].endswith("[1m]"))
+        self.assertFalse(cs["default_sonnet_model"].endswith("[1m]"))
+        self.assertTrue(cs["default_haiku_model"].endswith("[1m]"))
+
+    async def test_save_without_1m_suffixes_removes_markers(self) -> None:
+        state = (await self.client.get("/config/api/state")).json()
+        payload = _ui_payload(state)
+        for route in payload["routes"]:
+            route["model"] = "model-a"
+        resp = await self.client.post("/config/api/save", json=payload)
+        self.assertEqual(resp.status_code, 200)
+        env = self._read_settings()["env"]
+        self.assertEqual(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "claude-sonnet-4-6")
+        self.assertEqual(env["ANTHROPIC_DEFAULT_FABLE_MODEL"], "claude-fable-5-1")
+        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-fable-5-1")
+
+
 class ModelVariantTests(unittest.TestCase):
+    def test_tier_wants_1m_reads_tier_routes(self) -> None:
+        wants = _tier_wants_1m({"routes": [
+            {"pattern": "(?i)^claude-opus", "provider": "p", "model": "M[1M]"},
+            {"pattern": "(?i)^claude-haiku", "provider": "p", "model": "H"},
+        ]})
+        self.assertTrue(wants["opus"])
+        self.assertFalse(wants["haiku"])
+        self.assertFalse(wants["sonnet"])
+
+    def test_set_context_suffix_adds_and_removes(self) -> None:
+        self.assertEqual(_set_context_suffix("claude-opus-4-7", True), "claude-opus-4-7[1m]")
+        self.assertEqual(_set_context_suffix("claude-opus-4-7[1m]",False), "claude-opus-4-7")
+        self.assertEqual(_set_context_suffix("", True), "")
+
     def test_expand_model_variants_adds_1m_and_dedupes(self) -> None:
         self.assertEqual(
             _expand_model_variants(["Foo", "Bar[1M]", "Foo", "baz[1m]"]),
