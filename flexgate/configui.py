@@ -33,6 +33,22 @@ from starlette.routing import Route
 from flexgate.config import get_default_config_path, load_config
 from flexgate.migrate import CURRENT_CONFIG_VERSION
 from flexgate.configui_html import HTML as _HTML
+from flexgate.ccswitch import (
+    default_ccswitch_db_path,
+    flexgate_provider_fingerprint,
+    flexgate_provider_from_record,
+    load_ccswitch_source,
+    plan_ccswitch_import,
+)
+from flexgate.import_history import (
+    capture_snapshot,
+    ensure_current_snapshot,
+    get_snapshot,
+    load_import_index,
+    public_history,
+    read_snapshot_bytes,
+    save_import_index,
+)
 
 logger = logging.getLogger("flexgate.configui")
 
@@ -338,6 +354,7 @@ def _state_payload(config_path: str, lang: str = "zh") -> dict:
             "api_timeout_ms": cs.get("api_timeout_ms", 3000000),
         },
         "claude_file": _claude_summary(),
+        "ccswitch": _ccswitch_state_block(config_path),
         "log_path": os.path.join(os.path.dirname(config_path) or ".", "flexgate.log"),
     }
 
@@ -349,6 +366,94 @@ def _prune_backups(config_path: str, keep: int = _BACKUPS_TO_KEEP) -> None:
             os.unlink(old)
         except OSError:
             pass
+
+
+def _ccswitch_history_public(config_path: str) -> dict:
+    try:
+        index = load_import_index(config_path)
+        return public_history(config_path, index)
+    except Exception as exc:
+        return {
+            "active_snapshot_id": None,
+            "current_config_sha256": None,
+            "managed_providers": [],
+            "snapshots": [],
+            "error": str(exc),
+        }
+
+
+def _ccswitch_state_block(config_path: str) -> dict:
+    try:
+        source = load_ccswitch_source()
+        meta = dict(source.get("meta") or {})
+    except Exception as exc:
+        meta = {
+            "path": default_ccswitch_db_path(),
+            "exists": False,
+            "format": "none",
+            "schema_version": None,
+            "provider_count": 0,
+            "warnings": [],
+            "error": str(exc),
+        }
+    meta["history"] = _ccswitch_history_public(config_path)
+    return meta
+
+
+def _raw_provider_names(raw: dict) -> list[str]:
+    providers = raw.get("providers") if isinstance(raw, dict) else None
+    if not isinstance(providers, dict):
+        return []
+    return sorted(str(name) for name in providers.keys())
+
+
+def _serialize_config_bytes(raw: dict) -> bytes:
+    import yaml
+
+    return yaml.safe_dump(raw, allow_unicode=True, sort_keys=False).encode("utf-8")
+
+
+def _validate_config_bytes(config_path: str, data: bytes):
+    directory = os.path.dirname(config_path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".config-ui-", suffix=".yaml", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        return load_config(tmp)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _write_config_bytes_with_backup(config_path: str, data: bytes) -> str | None:
+    directory = os.path.dirname(config_path) or "."
+    os.makedirs(directory, exist_ok=True)
+    backup = None
+    if os.path.exists(config_path):
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup = f"{config_path}.bak-{ts}"
+        suffix = 1
+        while os.path.exists(backup):
+            backup = f"{config_path}.bak-{ts}-{suffix}"
+            suffix += 1
+        shutil.copy2(config_path, backup)
+    fd, tmp = tempfile.mkstemp(prefix=".config-ui-", suffix=".yaml", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, config_path)
+        _prune_backups(config_path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return backup
 
 
 def _lang(request: Request) -> str:
@@ -528,8 +633,6 @@ def configui_routes(config_path: str | None) -> list[Route]:
                 if not isinstance(models, list):
                     return _err(request, f"供应商 {name} 的 available_models 必须是数组", f"Provider {name}: available_models must be an array")
                 models = [str(m).strip() for m in models if str(m).strip()]
-                if not models:
-                    return _err(request, f"供应商 {name} 至少需要一个可用模型", f"Provider {name}: at least one available model is required")
 
                 old_p = old_providers.get(name)
                 p_out = copy.deepcopy(old_p) if isinstance(old_p, dict) else {}
@@ -863,6 +966,253 @@ def configui_routes(config_path: str | None) -> list[Route]:
             "raw_count": len(raw_ids),
         })
 
+    async def ccswitch_preview(request: Request) -> JSONResponse:
+        lang = _lang(request)
+        try:
+            raw = _load_raw(path, lang)
+            index = load_import_index(path)
+            source = load_ccswitch_source()
+            plan = plan_ccswitch_import(raw, index.get("managed") or {}, source)
+        except ValueError as exc:
+            return _err(request, str(exc), str(exc), 500)
+        except Exception as exc:
+            return _err(request, f"读取 cc-switch 失败：{exc}", f"Failed to read cc-switch: {exc}", 500)
+        payload = {key: value for key, value in plan.items() if key != "raw"}
+        payload["ok"] = True
+        payload["history"] = _ccswitch_history_public(path)
+        return JSONResponse(payload)
+
+    async def ccswitch_import(request: Request) -> JSONResponse:
+        lang = _lang(request)
+        if not (request.headers.get("content-type") or "").lower().startswith("application/json"):
+            return _err(request, "Content-Type 必须是 application/json", "Content-Type must be application/json", 415)
+        try:
+            body = await request.json()
+        except Exception:
+            return _err(request, "请求体不是合法 JSON", "Request body is not valid JSON", 400)
+        if not isinstance(body, dict):
+            return _err(request, "请求体必须是 JSON 对象", "Request body must be a JSON object", 400)
+        raw_ids = body.get("ids")
+        if raw_ids is not None and not isinstance(raw_ids, list):
+            return _err(request, "ids 必须是数组", "ids must be an array", 400)
+        try:
+            old_raw = _load_raw(path, lang)
+            index = load_import_index(path)
+            source = load_ccswitch_source()
+        except ValueError as exc:
+            return _err(request, str(exc), str(exc), 500)
+        plan = plan_ccswitch_import(old_raw, index.get("managed") or {}, source)
+        items_by_id = {item["id"]: item for item in plan["items"]}
+        if raw_ids is None:
+            selected_ids = [item["id"] for item in plan["items"] if item["importable"]]
+        else:
+            selected_ids = []
+            for value in raw_ids:
+                source_id = str(value).strip()
+                if source_id and source_id not in selected_ids:
+                    selected_ids.append(source_id)
+        if not selected_ids:
+            return _err(request, "请选择至少一个可导入的供应商", "Select at least one importable provider", 400)
+
+        new_raw = copy.deepcopy(old_raw) if old_raw else {}
+        new_raw["config_version"] = CURRENT_CONFIG_VERSION
+        providers = new_raw.get("providers")
+        if not isinstance(providers, dict):
+            providers = {}
+        managed = copy.deepcopy(index.get("managed") or {})
+        added: list[str] = []
+        updated: list[str] = []
+        skipped: list[dict] = []
+        imported_ids: list[str] = []
+        for source_id in selected_ids:
+            item = items_by_id.get(source_id)
+            if item is None:
+                skipped.append({"id": source_id, "name": "", "status": "invalid", "reason_code": "unknown_id"})
+                continue
+            if not item["importable"]:
+                skipped.append({
+                    "id": source_id,
+                    "name": item["name"],
+                    "status": item["status"],
+                    "reason_code": item.get("reason_code") or "",
+                })
+                continue
+            record = plan["raw"].get(source_id)
+            if record is None:
+                skipped.append({"id": source_id, "name": item["name"], "status": "invalid", "reason_code": "unknown_id"})
+                continue
+            target = item["target_name"]
+            existing = providers.get(target)
+            old_provider = existing if isinstance(existing, dict) else None
+            provider = flexgate_provider_from_record(record)
+            if old_provider is not None:
+                merged = copy.deepcopy(old_provider)
+                merged.update(provider)
+                if provider.get("wire") != "responses":
+                    merged.pop("wire", None)
+                provider = merged
+            providers[target] = provider
+            managed[target] = {
+                "source_id": record["id"],
+                "source_name": record["name"],
+                "source_fingerprint": record["source_fingerprint"],
+                "flexgate_fingerprint": flexgate_provider_fingerprint(provider),
+                "imported_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+            if old_provider is None:
+                added.append(target)
+            else:
+                updated.append(target)
+            imported_ids.append(source_id)
+
+        if not imported_ids:
+            return _err(
+                request,
+                "没有可导入的供应商（冲突或已修改的条目已跳过）",
+                "No importable providers selected (conflicts or locally modified providers were skipped)",
+                400,
+            )
+
+        new_raw["providers"] = providers
+        new_bytes = _serialize_config_bytes(new_raw)
+        try:
+            cfg = _validate_config_bytes(path, new_bytes)
+        except Exception as exc:
+            return _err(request, f"配置校验失败：{exc}", f"Config validation failed: {exc}", 400)
+
+        source_meta = source.get("meta") or {}
+        ensure_current_snapshot(
+            path,
+            index,
+            kind="baseline" if not index.get("snapshots") else "pre-import",
+            provider_names=_raw_provider_names(old_raw),
+            source={},
+        )
+        backup = _write_config_bytes_with_backup(path, new_bytes)
+        summary = {"added": added, "updated": updated, "skipped": skipped}
+        snapshot = capture_snapshot(
+            path,
+            index,
+            kind="import",
+            config_bytes=new_bytes,
+            provider_names=sorted(str(name) for name in providers.keys()),
+            source=source_meta,
+            summary=summary,
+            managed=managed,
+        )
+        index["managed"] = managed
+        index["current_id"] = snapshot["id"]
+        save_import_index(path, index)
+        claude_sync = _apply_claude_context_sync(new_raw)
+        if isinstance(claude_sync, dict) and claude_sync.get("error"):
+            logger.warning("Claude Code settings sync skipped after cc-switch import: %s", claude_sync["error"])
+        try:
+            request.app.state.config = cfg
+        except Exception:
+            pass
+        logger.info("Imported %d cc-switch provider(s): added=%s updated=%s", len(imported_ids), added, updated)
+        return JSONResponse({
+            "ok": True,
+            "summary": summary,
+            "imported_ids": imported_ids,
+            "backup": backup,
+            "snapshot": {"id": snapshot["id"], "created_at": snapshot["created_at"], "kind": snapshot["kind"]},
+            "history": _ccswitch_history_public(path),
+            "claude_sync": claude_sync,
+        })
+
+    async def ccswitch_restore(request: Request) -> JSONResponse:
+        lang = _lang(request)
+        if not (request.headers.get("content-type") or "").lower().startswith("application/json"):
+            return _err(request, "Content-Type 必须是 application/json", "Content-Type must be application/json", 415)
+        try:
+            body = await request.json()
+        except Exception:
+            return _err(request, "请求体不是合法 JSON", "Request body is not valid JSON", 400)
+        if not isinstance(body, dict):
+            return _err(request, "请求体必须是 JSON 对象", "Request body must be a JSON object", 400)
+        snapshot_id = str(body.get("snapshot_id") or "").strip()
+        if not snapshot_id:
+            return _err(request, "缺少 snapshot_id", "Missing snapshot_id", 400)
+        try:
+            index = load_import_index(path)
+        except ValueError as exc:
+            return _err(request, str(exc), str(exc), 500)
+        snapshot = get_snapshot(index, snapshot_id)
+        if snapshot is None:
+            return _err(request, f"找不到历史版本：{snapshot_id}", f"Unknown snapshot: {snapshot_id}", 404)
+        try:
+            target_bytes = read_snapshot_bytes(path, snapshot)
+        except Exception as exc:
+            return _err(request, f"读取历史版本失败：{exc}", f"Failed to read snapshot: {exc}", 500)
+        import yaml as _yaml
+
+        try:
+            target_raw = _yaml.safe_load(target_bytes)
+        except Exception as exc:
+            return _err(request, f"历史版本不是合法 YAML：{exc}", f"Snapshot is not valid YAML: {exc}", 400)
+        if not isinstance(target_raw, dict):
+            return _err(request, "历史版本不是有效的配置", "Snapshot is not a valid config", 400)
+        try:
+            cfg = _validate_config_bytes(path, target_bytes)
+        except Exception as exc:
+            return _err(request, f"配置校验失败：{exc}", f"Config validation failed: {exc}", 400)
+
+        current_bytes = None
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                current_bytes = f.read()
+        if current_bytes is not None and current_bytes == target_bytes:
+            index["managed"] = copy.deepcopy(snapshot.get("managed") or {})
+            index["current_id"] = snapshot["id"]
+            try:
+                save_import_index(path, index)
+            except Exception:
+                pass
+            try:
+                request.app.state.config = cfg
+            except Exception:
+                pass
+            return JSONResponse({
+                "ok": True,
+                "restored": snapshot["id"],
+                "noop": True,
+                "history": _ccswitch_history_public(path),
+                "claude_sync": {"changed": False, "changes": {}},
+            })
+
+        try:
+            old_raw = _load_raw(path, lang)
+        except ValueError:
+            old_raw = {}
+        ensure_current_snapshot(
+            path,
+            index,
+            kind="pre-restore",
+            provider_names=_raw_provider_names(old_raw),
+            summary={"restore_target": snapshot["id"]},
+        )
+        backup = _write_config_bytes_with_backup(path, target_bytes)
+        index["managed"] = copy.deepcopy(snapshot.get("managed") or {})
+        index["current_id"] = snapshot["id"]
+        save_import_index(path, index)
+        claude_sync = _apply_claude_context_sync(target_raw)
+        if isinstance(claude_sync, dict) and claude_sync.get("error"):
+            logger.warning("Claude Code settings sync skipped after restore: %s", claude_sync["error"])
+        try:
+            request.app.state.config = cfg
+        except Exception:
+            pass
+        logger.info("Restored config snapshot %s", snapshot["id"])
+        return JSONResponse({
+            "ok": True,
+            "restored": snapshot["id"],
+            "noop": False,
+            "backup": backup,
+            "history": _ccswitch_history_public(path),
+            "claude_sync": claude_sync,
+        })
+
     async def logs(request: Request) -> JSONResponse:
         try:
             lines = int(request.query_params.get("lines", "150"))
@@ -892,6 +1242,9 @@ def configui_routes(config_path: str | None) -> list[Route]:
         Route("/config/api/test", test, methods=["POST"]),
         Route("/config/api/apply-claude", apply_claude, methods=["POST"]),
         Route("/config/api/fetch-models", fetch_models, methods=["POST"]),
+        Route("/config/api/ccswitch/preview", ccswitch_preview, methods=["GET"]),
+        Route("/config/api/ccswitch/import", ccswitch_import, methods=["POST"]),
+        Route("/config/api/ccswitch/restore", ccswitch_restore, methods=["POST"]),
         Route("/config/api/logs", logs, methods=["GET"]),
     ]
 

@@ -65,11 +65,23 @@ details#advanced-routes summary{cursor:pointer;color:var(--muted);user-select:no
 .route-row .idx{color:var(--muted);text-align:center}
 .route-row input[type=text],.route-row select{width:100%}
 .route-row .acts{display:flex;gap:4px}
-#modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;align-items:flex-start;justify-content:center;padding:40px 16px;z-index:50;overflow:auto}
-#modal-backdrop.open{display:flex}
+#modal-backdrop,#ccs-modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;align-items:flex-start;justify-content:center;padding:40px 16px;z-index:50;overflow:auto}
+#modal-backdrop.open,#ccs-modal-backdrop.open{display:flex}
 .modal{background:var(--card);border-radius:14px;width:min(700px,100%);padding:20px;box-shadow:var(--shadow)}
 .modal h2{margin:0 0 14px;font-size:17px}
 .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.ccs-item{border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px;display:flex;gap:10px;align-items:flex-start}
+.ccs-item.disabled{opacity:.68}
+.ccs-item input[type=checkbox]{margin-top:3px;flex:none}
+.ccs-item-main{flex:1;min-width:0}
+.ccs-item-title{font-weight:600;word-break:break-word}
+.ccs-meta{font-size:12px;color:var(--muted);margin-top:2px;word-break:break-word}
+.ccs-reason{font-size:12px;color:var(--warn);margin-top:3px;word-break:break-word}
+.ccs-history-item{border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px;display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap}
+.ccs-history-main{flex:1;min-width:220px}
+.ccs-history-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.ccs-history-title{font-weight:600;word-break:break-word}
+.ccs-preview-list{max-height:55vh;overflow:auto;margin-top:10px}
 pre.log{background:var(--log-bg);color:var(--log-text);padding:14px;border-radius:10px;overflow:auto;max-height:62vh;font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-all}
 #toast{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;flex-direction:column;gap:8px}
 .toast{background:var(--toast-bg);color:#fff;padding:10px 14px;border-radius:10px;border:1px solid var(--line);box-shadow:0 8px 20px rgba(0,0,0,.2);max-width:440px;font-size:13px}
@@ -90,6 +102,9 @@ table.kv td:first-child{color:var(--muted);width:190px}
   .route-row .acts{justify-content:flex-end}
   .tier-row{grid-template-columns:1fr;gap:6px;padding:12px 0}
   .modal{padding:14px}
+  .ccs-item{flex-direction:column}
+  .ccs-history-item{flex-direction:column}
+  .ccs-preview-list{max-height:50vh}
   #toast{left:10px;right:10px;top:8px;bottom:auto;z-index:200}
   .toast{max-width:none;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.35)}
   table.kv td:first-child{width:110px}
@@ -117,6 +132,17 @@ table.kv td:first-child{color:var(--muted);width:190px}
       <div class="muted" data-i18n="providers_intro">上游模型供应商（Anthropic 兼容端点）。API Key 只保存在本机配置文件中，页面里只显示打码值。</div>
       <div class="grow"></div>
       <button id="add-provider-btn" class="primary" data-i18n="add_provider">+ 新增供应商</button>
+    </div>
+    <div class="card" id="ccs-card">
+      <div class="row" style="align-items:flex-start">
+        <div style="flex:1;min-width:220px">
+          <h3 style="margin:0 0 4px" data-i18n="ccs_title">从 cc-switch 导入（只读）</h3>
+          <div class="hint" data-i18n="ccs_hint">读取 cc-switch 的 Claude 供应商数据和密钥，不会写入 cc-switch 数据库；已存在的手动供应商不会被覆盖，每次导入前会自动保存历史快照。</div>
+          <div class="hint" id="ccs-source-info" style="margin-top:6px"></div>
+        </div>
+        <button id="ccs-open-btn" class="primary" data-i18n="ccs_open_btn">从 cc-switch 导入…</button>
+      </div>
+      <div id="ccs-history" style="margin-top:10px"></div>
     </div>
     <div id="providers-list" class="provider-grid"></div>
   </section>
@@ -195,6 +221,22 @@ table.kv td:first-child{color:var(--muted);width:190px}
   <div class="modal-actions">
     <button id="pf-cancel-btn" data-i18n="cancel">取消</button>
     <button id="pf-save-btn" class="primary" data-i18n="ok">确定</button>
+  </div>
+</div></div>
+
+<div id="ccs-modal-backdrop"><div class="modal" style="width:min(860px,100%)">
+  <h2 data-i18n="ccs_modal_title">从 cc-switch 导入供应商</h2>
+  <div class="hint" id="ccs-modal-source"></div>
+  <div id="ccs-preview-list" class="ccs-preview-list"></div>
+  <div class="row" style="margin-top:10px">
+    <button id="ccs-select-importable" data-i18n="ccs_select_importable">全选可导入</button>
+    <button id="ccs-select-none" data-i18n="ccs_select_none">清空选择</button>
+    <div class="grow"></div>
+    <span class="hint" id="ccs-import-summary"></span>
+  </div>
+  <div class="modal-actions">
+    <button id="ccs-cancel-btn" data-i18n="cancel">取消</button>
+    <button id="ccs-import-btn" class="primary" data-i18n="ccs_import_btn">导入所选</button>
   </div>
 </div></div>
 
@@ -326,6 +368,68 @@ const I18N = {
     toast_saved: '已保存并生效',
     toast_1m_synced: '已同步 Claude Code 的 1M 上下文标记（{0} 项）',
     toast_1m_sync_error: '同步 Claude Code 设置失败：{0}',
+    ccs_title: '从 cc-switch 导入（只读）',
+    ccs_hint: '读取 cc-switch 的 Claude 供应商数据和密钥，不会写入 cc-switch 数据库；已存在的手动供应商不会被覆盖，每次导入前会自动保存历史快照。',
+    ccs_open_btn: '从 cc-switch 导入…',
+    ccs_modal_title: '从 cc-switch 导入供应商',
+    ccs_source_ready: '数据源：{0} · 格式 {1} · schema v{2} · {3} 个 Claude 供应商',
+    ccs_source_missing: '未检测到 cc-switch 数据库：{0}',
+    ccs_source_error: '读取 cc-switch 失败：{0}',
+    ccs_source_legacy: '（旧版 config.json 兼容模式）',
+    ccs_loading: '正在读取 cc-switch 数据…',
+    ccs_no_items: '没有找到可显示的 cc-switch Claude 供应商。',
+    ccs_select_importable: '全选可导入',
+    ccs_select_none: '清空选择',
+    ccs_import_btn: '导入所选',
+    ccs_import_none_selected: '请先勾选要导入的供应商',
+    ccs_dirty_confirm: '当前页面有未保存的修改，导入/切换会基于已保存配置执行并丢弃未保存修改。确定继续？',
+    ccs_imported: '已导入：新增 {0} 个，更新 {1} 个，跳过 {2} 个',
+    ccs_import_summary: '已选 {0} 个',
+    ccs_import_success_status: 'cc-switch 导入完成',
+    ccs_target_label: '导入为',
+    ccs_current_provider: 'cc-switch 当前',
+    ccs_status_new: '新增',
+    ccs_status_update: '更新',
+    ccs_status_same: '已是最新',
+    ccs_status_modified: '已手动修改，跳过',
+    ccs_status_conflict: '名称冲突，跳过',
+    ccs_status_unsupported: '协议不支持',
+    ccs_status_invalid: '信息不完整',
+    ccs_reason_no_base_url: '缺少 Base URL',
+    ccs_reason_invalid_base_url: 'Base URL 无效',
+    ccs_reason_no_api_key: '缺少 API Key（或需要 OAuth 登录）',
+    ccs_reason_unsupported_api_format: '不支持的 apiFormat：{0}',
+    ccs_reason_conflict_manual_provider: 'Flexgate 已有同名但非导入的供应商，已跳过',
+    ccs_reason_conflict_source_mismatch: '目标名称已被其他来源占用，已跳过',
+    ccs_reason_modified_in_flexgate: '该导入供应商在 Flexgate 中被手动修改过，为保护你的编辑已跳过',
+    ccs_reason_identical: '与当前配置一致',
+    ccs_reason_source_changed: 'cc-switch 中有更新',
+    ccs_reason_unknown_id: '未知条目',
+    ccs_warn_no_model_hints: 'cc-switch 未提供模型提示，导入后可在“模型路由”里点“获取模型列表”补充',
+    ccs_warn_oauth_provider: 'OAuth 类型供应商',
+    ccs_history_title: '导入历史与版本切换',
+    ccs_history_empty: '还没有导入历史。首次导入会自动保存当前配置为初始快照。',
+    ccs_history_active: '当前版本',
+    ccs_history_restore: '切换到此版本',
+    ccs_history_restore_confirm: '确定把配置切换到这个历史版本吗？当前配置会先自动保存为快照，可随时切回。',
+    ccs_history_restored: '已切换到历史版本',
+    ccs_history_unmatched: '当前配置已手动修改，不在任何历史快照中；切换历史版本前会先自动保存当前配置。',
+    ccs_history_match: '当前配置与高亮的历史快照一致。',
+    ccs_history_kind_baseline: '初始快照',
+    ccs_history_kind_import: 'cc-switch 导入',
+    'ccs_history_kind_pre-import': '导入前自动快照',
+    'ccs_history_kind_pre-restore': '切换前自动快照',
+    ccs_history_snapshot: '历史快照',
+    ccs_history_providers: '供应商：{0}',
+    ccs_history_no_providers: '（无供应商）',
+    ccs_history_added: '新增 {0}',
+    ccs_history_updated: '更新 {0}',
+    ccs_history_skipped: '跳过 {0}',
+    ccs_history_source: 'cc-switch schema v{0}',
+    ccs_history_source_json: 'cc-switch config.json',
+    ccs_history_error: '历史记录读取失败：{0}',
+    ccs_models_count: '模型 {0} 个',
+    ccs_keys_count: 'Key {0} 个',
     server_error: '服务器返回异常 ({0})',
     request_failed: '请求失败 ({0})'
   },
@@ -451,6 +555,68 @@ const I18N = {
     toast_saved: 'Saved and applied',
     toast_1m_synced: 'Synced Claude Code 1M context markers ({0} items)',
     toast_1m_sync_error: 'Failed to sync Claude Code settings: {0}',
+    ccs_title: 'Import from cc-switch (read-only)',
+    ccs_hint: 'Reads Claude providers and keys from cc-switch without writing to its database. Existing manual providers are never overwritten, and every import saves a snapshot first.',
+    ccs_open_btn: 'Import from cc-switch…',
+    ccs_modal_title: 'Import providers from cc-switch',
+    ccs_source_ready: 'Source: {0} · format {1} · schema v{2} · {3} Claude providers',
+    ccs_source_missing: 'cc-switch database not found: {0}',
+    ccs_source_error: 'Failed to read cc-switch: {0}',
+    ccs_source_legacy: ' (legacy config.json compatibility mode)',
+    ccs_loading: 'Reading cc-switch data…',
+    ccs_no_items: 'No cc-switch Claude providers found.',
+    ccs_select_importable: 'Select importable',
+    ccs_select_none: 'Clear selection',
+    ccs_import_btn: 'Import selected',
+    ccs_import_none_selected: 'Select at least one provider to import',
+    ccs_dirty_confirm: 'This page has unsaved changes. Import/switch runs against the saved config and will discard them. Continue?',
+    ccs_imported: 'Imported: {0} added, {1} updated, {2} skipped',
+    ccs_import_summary: '{0} selected',
+    ccs_import_success_status: 'cc-switch import complete',
+    ccs_target_label: 'Import as',
+    ccs_current_provider: 'cc-switch current',
+    ccs_status_new: 'New',
+    ccs_status_update: 'Update',
+    ccs_status_same: 'Up to date',
+    ccs_status_modified: 'Modified locally — skipped',
+    ccs_status_conflict: 'Name conflict — skipped',
+    ccs_status_unsupported: 'Unsupported protocol',
+    ccs_status_invalid: 'Incomplete',
+    ccs_reason_no_base_url: 'Missing Base URL',
+    ccs_reason_invalid_base_url: 'Invalid Base URL',
+    ccs_reason_no_api_key: 'Missing API key (or OAuth login required)',
+    ccs_reason_unsupported_api_format: 'Unsupported apiFormat: {0}',
+    ccs_reason_conflict_manual_provider: 'A non-imported Flexgate provider already uses this name — skipped',
+    ccs_reason_conflict_source_mismatch: 'Target name is owned by another source — skipped',
+    ccs_reason_modified_in_flexgate: 'This imported provider was edited in Flexgate — skipped to protect your changes',
+    ccs_reason_identical: 'Matches current config',
+    ccs_reason_source_changed: 'Changed in cc-switch',
+    ccs_reason_unknown_id: 'Unknown entry',
+    ccs_warn_no_model_hints: 'cc-switch has no model hints; use “Fetch models” on the Routing tab after import',
+    ccs_warn_oauth_provider: 'OAuth provider',
+    ccs_history_title: 'Import history & version switching',
+    ccs_history_empty: 'No import history yet. The first import automatically saves the current config as a baseline snapshot.',
+    ccs_history_active: 'Current',
+    ccs_history_restore: 'Switch to this version',
+    ccs_history_restore_confirm: 'Switch the config to this historical version? The current config will be saved as a snapshot first so you can switch back.',
+    ccs_history_restored: 'Switched to historical version',
+    ccs_history_unmatched: 'Current config has manual changes and is not in any snapshot; switching will save it automatically first.',
+    ccs_history_match: 'Current config matches the highlighted snapshot.',
+    ccs_history_kind_baseline: 'Baseline snapshot',
+    ccs_history_kind_import: 'cc-switch import',
+    'ccs_history_kind_pre-import': 'Auto snapshot before import',
+    'ccs_history_kind_pre-restore': 'Auto snapshot before switch',
+    ccs_history_snapshot: 'Snapshot',
+    ccs_history_providers: 'Providers: {0}',
+    ccs_history_no_providers: '(no providers)',
+    ccs_history_added: '{0} added',
+    ccs_history_updated: '{0} updated',
+    ccs_history_skipped: '{0} skipped',
+    ccs_history_source: 'cc-switch schema v{0}',
+    ccs_history_source_json: 'cc-switch config.json',
+    ccs_history_error: 'Failed to read history: {0}',
+    ccs_models_count: '{0} models',
+    ccs_keys_count: '{0} keys',
     server_error: 'Unexpected server response ({0})',
     request_failed: 'Request failed ({0})'
   }
@@ -462,6 +628,7 @@ let dirty = false;
 let editingProvider = null;
 let tierStatus = {};
 let logsLoaded = false;
+let ccsPreview = null;
 
 function t(key, ...args) {
   let s = (I18N[lang] && I18N[lang][key] !== undefined) ? I18N[lang][key]
@@ -526,6 +693,7 @@ function applyI18n() {
     renderProviders();
     renderRoutes();
     renderClaude();
+    renderCcSwitch();
   }
   if ($('#modal-backdrop').classList.contains('open')) updateModalTitle();
   if (!logsLoaded) $('#log-box').textContent = t('loading');
@@ -590,6 +758,7 @@ async function loadState() {
   renderProviders();
   renderRoutes();
   renderClaude();
+  renderCcSwitch();
 }
 
 /* ── providers ── */
@@ -730,6 +899,248 @@ async function runTest(payload, outEl) {
   } catch (e) {
     outEl.textContent = '✗ ' + e.message;
     outEl.style.color = 'var(--err)';
+  }
+}
+
+/* ── cc-switch import & history ── */
+function ccsKindLabel(kind) {
+  const key = 'ccs_history_kind_' + kind;
+  const val = t(key);
+  return val === key ? (kind ? String(kind) : t('ccs_history_snapshot')) : val;
+}
+
+function ccsSourceText(meta) {
+  if (!meta) return '';
+  if (meta.error) return t('ccs_source_error', meta.error) + (meta.path ? ' · ' + meta.path : '');
+  if (!meta.exists) return t('ccs_source_missing', meta.path || '~/.cc-switch/cc-switch.db');
+  const fmt = meta.format || 'sqlite';
+  const ver = (meta.schema_version === null || meta.schema_version === undefined) ? '?' : meta.schema_version;
+  let text = t('ccs_source_ready', meta.path || '', fmt, ver, meta.provider_count || 0);
+  if (Array.isArray(meta.warnings) && meta.warnings.indexOf('legacy_json') >= 0) text += t('ccs_source_legacy');
+  return text;
+}
+
+function ccsFmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', { hour12: false });
+}
+
+function renderCcSwitch() {
+  const info = $('#ccs-source-info');
+  const wrap = $('#ccs-history');
+  if (!info || !wrap) return;
+  const src = (state && state.ccswitch) || {};
+  info.textContent = ccsSourceText(src);
+  wrap.textContent = '';
+  const history = src.history || {};
+  const header = el('div', 'row');
+  header.appendChild(el('strong', '', t('ccs_history_title')));
+  header.appendChild(el('div', 'grow'));
+  const managed = history.managed_providers || [];
+  if (managed.length) header.appendChild(el('span', 'badge gray', t('ccs_history_providers', managed.length)));
+  wrap.appendChild(header);
+  if (history.error) {
+    wrap.appendChild(el('div', 'hint', t('ccs_history_error', history.error)));
+    return;
+  }
+  const snapshots = history.snapshots || [];
+  if (!snapshots.length) {
+    wrap.appendChild(el('div', 'hint', t('ccs_history_empty')));
+    return;
+  }
+  wrap.appendChild(el('div', 'hint', history.active_snapshot_id ? t('ccs_history_match') : t('ccs_history_unmatched')));
+  for (const snap of snapshots) {
+    const item = el('div', 'ccs-history-item');
+    const main = el('div', 'ccs-history-main');
+    const titleRow = el('div', 'row');
+    titleRow.appendChild(el('span', 'ccs-history-title', ccsKindLabel(snap.kind)));
+    if (snap.active) titleRow.appendChild(el('span', 'badge ok', t('ccs_history_active')));
+    const source = snap.source || {};
+    if (source.format === 'sqlite') {
+      const v = (source.schema_version === null || source.schema_version === undefined) ? '?' : source.schema_version;
+      titleRow.appendChild(el('span', 'badge gray', t('ccs_history_source', v)));
+    } else if (source.format === 'json') {
+      titleRow.appendChild(el('span', 'badge gray', t('ccs_history_source_json')));
+    }
+    main.appendChild(titleRow);
+    main.appendChild(el('div', 'ccs-meta', ccsFmtTime(snap.created_at)));
+    const provs = snap.providers || [];
+    main.appendChild(el('div', 'ccs-meta', t('ccs_history_providers', provs.length ? provs.join(', ') : t('ccs_history_no_providers'))));
+    const summary = snap.summary || {};
+    const parts = [];
+    if (Array.isArray(summary.added) && summary.added.length) parts.push(t('ccs_history_added', summary.added.length));
+    if (Array.isArray(summary.updated) && summary.updated.length) parts.push(t('ccs_history_updated', summary.updated.length));
+    if (Array.isArray(summary.skipped) && summary.skipped.length) parts.push(t('ccs_history_skipped', summary.skipped.length));
+    if (parts.length) main.appendChild(el('div', 'ccs-meta', parts.join(' · ')));
+    item.appendChild(main);
+    const actions = el('div', 'ccs-history-actions');
+    const btn = el('button', 'small' + (snap.active ? '' : ' primary'), t('ccs_history_restore'));
+    btn.disabled = !!snap.active;
+    btn.onclick = () => restoreCcSwitchSnapshot(snap.id);
+    actions.appendChild(btn);
+    item.appendChild(actions);
+    wrap.appendChild(item);
+  }
+}
+
+function ccsStatusLabel(item) {
+  const key = 'ccs_status_' + item.status;
+  const val = t(key);
+  return val === key ? String(item.status || '') : val;
+}
+
+function ccsReasonText(item) {
+  if (!item.reason_code) return '';
+  const key = 'ccs_reason_' + item.reason_code;
+  const args = item.reason_code === 'unsupported_api_format'
+    ? [item.reason_detail || '']
+    : (item.reason_code === 'conflict_source_mismatch' ? [item.reason_detail || ''] : []);
+  const text = t(key, ...args);
+  return text === key ? String(item.reason_code) : text;
+}
+
+async function openCcSwitchModal() {
+  $('#ccs-modal-backdrop').classList.add('open');
+  $('#ccs-modal-source').textContent = t('ccs_loading');
+  $('#ccs-preview-list').textContent = '';
+  $('#ccs-import-summary').textContent = '';
+  $('#ccs-import-btn').disabled = true;
+  ccsPreview = null;
+  try {
+    const data = await api('/config/api/ccswitch/preview');
+    ccsPreview = data;
+    $('#ccs-modal-source').textContent = ccsSourceText(data.source || {});
+    renderCcSwitchPreview();
+  } catch (e) {
+    $('#ccs-modal-source').textContent = '';
+    const listEl = $('#ccs-preview-list');
+    listEl.textContent = '';
+    listEl.appendChild(el('div', 'ccs-reason', e.message));
+    toast(e.message, 'err');
+  }
+}
+
+function closeCcSwitchModal() {
+  $('#ccs-modal-backdrop').classList.remove('open');
+}
+
+function ccsSelectedIds() {
+  return $$('#ccs-preview-list input[type=checkbox]')
+    .filter(cb => cb.checked && !cb.disabled)
+    .map(cb => cb.value);
+}
+
+function updateCcsSelectionSummary() {
+  const n = ccsSelectedIds().length;
+  const sum = $('#ccs-import-summary');
+  if (sum) sum.textContent = n ? t('ccs_import_summary', n) : '';
+  const btn = $('#ccs-import-btn');
+  if (btn) btn.disabled = !n;
+}
+
+function renderCcSwitchPreview() {
+  const listEl = $('#ccs-preview-list');
+  listEl.textContent = '';
+  if (!ccsPreview) return;
+  const items = ccsPreview.items || [];
+  if (!items.length) {
+    listEl.appendChild(el('div', 'hint', t('ccs_no_items')));
+    updateCcsSelectionSummary();
+    return;
+  }
+  for (const item of items) {
+    const row = el('label', 'ccs-item' + (item.importable ? '' : ' disabled'));
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = item.id;
+    cb.disabled = !item.importable;
+    cb.checked = !!item.selected_by_default && !!item.importable;
+    cb.onchange = updateCcsSelectionSummary;
+    row.appendChild(cb);
+    const main = el('div', 'ccs-item-main');
+    const titleRow = el('div', 'row');
+    titleRow.appendChild(el('span', 'ccs-item-title', item.name));
+    if (item.is_current) titleRow.appendChild(el('span', 'badge', t('ccs_current_provider')));
+    const badgeCls = (item.status === 'new' || item.status === 'update') ? 'badge ok' : (item.status === 'same' ? 'badge gray' : 'badge err');
+    titleRow.appendChild(el('span', badgeCls, ccsStatusLabel(item)));
+    main.appendChild(titleRow);
+    main.appendChild(el('div', 'ccs-meta', t('ccs_target_label') + ' ' + item.target_name + ' · ' + (item.base_url || '—') + ' · ' + (item.wire || item.api_format || '?')));
+    const counts = [];
+    if (item.key_count) counts.push(t('ccs_keys_count', item.key_count));
+    counts.push(t('ccs_models_count', (item.models || []).length));
+    let metaText = counts.join(' · ');
+    if (item.api_keys_masked && item.api_keys_masked.length) metaText += ' · ' + item.api_keys_masked.join(', ');
+    main.appendChild(el('div', 'ccs-meta', metaText));
+    if (item.models && item.models.length) {
+      main.appendChild(el('div', 'ccs-meta', item.models.slice(0, 12).join(', ') + (item.models.length > 12 ? ' …' : '')));
+    }
+    const reason = ccsReasonText(item);
+    if (reason) main.appendChild(el('div', 'ccs-reason', reason));
+    if (item.importable) {
+      for (const w of (item.warnings || [])) {
+        const key = 'ccs_warn_' + w;
+        const text = t(key);
+        main.appendChild(el('div', 'ccs-reason', text === key ? String(w) : text));
+      }
+    }
+    row.appendChild(main);
+    listEl.appendChild(row);
+  }
+  updateCcsSelectionSummary();
+}
+
+function ccsSelectImportable(all) {
+  $$('#ccs-preview-list input[type=checkbox]').forEach(cb => {
+    if (!cb.disabled) cb.checked = !!all;
+  });
+  updateCcsSelectionSummary();
+}
+
+async function importCcSwitchSelected() {
+  const ids = ccsSelectedIds();
+  if (!ids.length) { toast(t('ccs_import_none_selected'), 'err'); return; }
+  if (dirty && !confirm(t('ccs_dirty_confirm'))) return;
+  const btn = $('#ccs-import-btn');
+  btn.disabled = true;
+  try {
+    const data = await api('/config/api/ccswitch/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids })
+    });
+    const s = data.summary || {};
+    const added = (s.added || []).length;
+    const updated = (s.updated || []).length;
+    const skipped = (s.skipped || []).length;
+    closeCcSwitchModal();
+    await loadState();
+    toast(t('ccs_imported', added, updated, skipped), 'ok');
+    setSaveStatus('✓ ' + t('ccs_import_success_status'), 'var(--ok)');
+  } catch (e) {
+    toast(e.message, 'err');
+    btn.disabled = ccsSelectedIds().length === 0;
+  }
+}
+
+async function restoreCcSwitchSnapshot(id) {
+  if (!id) return;
+  const msg = dirty
+    ? t('ccs_dirty_confirm') + '\n' + t('ccs_history_restore_confirm')
+    : t('ccs_history_restore_confirm');
+  if (!confirm(msg)) return;
+  try {
+    await api('/config/api/ccswitch/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ snapshot_id: id })
+    });
+    await loadState();
+    toast(t('ccs_history_restored'), 'ok');
+    setSaveStatus('✓ ' + t('ccs_history_restored'), 'var(--ok)');
+  } catch (e) {
+    toast(e.message, 'err');
   }
 }
 
@@ -1169,7 +1580,13 @@ function bindEvents() {
   $('#pf-cancel-btn').onclick = closeProviderModal;
   $('#pf-save-btn').onclick = saveProviderFromModal;
   $('#modal-backdrop').addEventListener('click', e => { if (e.target.id === 'modal-backdrop') closeProviderModal(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeProviderModal(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeProviderModal(); closeCcSwitchModal(); } });
+  $('#ccs-open-btn').onclick = openCcSwitchModal;
+  $('#ccs-cancel-btn').onclick = closeCcSwitchModal;
+  $('#ccs-import-btn').onclick = importCcSwitchSelected;
+  $('#ccs-select-importable').onclick = () => ccsSelectImportable(true);
+  $('#ccs-select-none').onclick = () => ccsSelectImportable(false);
+  $('#ccs-modal-backdrop').addEventListener('click', e => { if (e.target.id === 'ccs-modal-backdrop') closeCcSwitchModal(); });
   $('#pf-test-btn').onclick = () => {
     const keys = parseKeys($('#pf-keys').value);
     const models = parseModels($('#pf-models').value);
