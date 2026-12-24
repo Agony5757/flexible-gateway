@@ -496,7 +496,8 @@ def _print_usage_summary(
             marker = _usage_marker(r)
             if plan is not None:
                 line = f"    {marker} {key.ljust(key_w)}  {_dim('plan')} {plan.ljust(plan_w)}"
-                for label, wq in (("5h", five), ("weekly", weekly)):
+                long_label = (weekly.label or "weekly") if weekly is not None else "weekly"
+                for label, wq in (("5h", five), (long_label, weekly)):
                     if wq is None:
                         line += f"   {label} —"
                     elif getattr(wq, "unlimited", False):

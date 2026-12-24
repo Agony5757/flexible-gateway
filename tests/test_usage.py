@@ -44,8 +44,21 @@ from flexgate.usage import (
 
 
 class KimiAdapterTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    async def _run(body):
+        provider = ProviderConfig("kimi", "https://api.kimi.com/coding", [ApiKey("test")])
+        seen_urls = []
+
+        def handler(req):
+            seen_urls.append(str(req.url))
+            return httpx.Response(200, json=body)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lines, quota, err = await _usage_kimi(client, provider, provider.api_keys[0], 3)
+        assert seen_urls == ["https://api.kimi.com/coding/v1/usages"]
+        return lines, quota, err
+
     async def test_used_text_is_used_not_remaining(self):
-        provider = ProviderConfig("kimi", "https://api.kimi.com/v1", [ApiKey("test")])
         body = {
             "user": {"membership": {"level": "LEVEL_ADVANCED"}},
             "usage": {"remaining": 63, "limit": 100, "resetTime": "2026-12-13T22:17:00+00:00"},
@@ -55,15 +68,113 @@ class KimiAdapterTests(unittest.IsolatedAsyncioTestCase):
             }],
             "parallel": {"limit": 30},
         }
-        async with httpx.AsyncClient(transport=httpx.MockTransport(
-            lambda req: httpx.Response(200, json=body)
-        )) as client:
-            lines, quota, err = await _usage_kimi(client, provider, provider.api_keys[0], 3)
+        lines, quota, err = await self._run(body)
         self.assertIsNone(err)
         self.assertAlmostEqual(quota.weekly.remaining_percent, 63.0)
+        self.assertIsNone(quota.weekly.label)
         self.assertEqual(quota.weekly.used_text, "37/100")
         self.assertAlmostEqual(quota.five_hour.remaining_percent, 74.0)
         self.assertEqual(quota.five_hour.used_text, "26/100")
+
+    async def test_new_payload_maps_monthly_and_ignores_legacy_usage(self):
+        body = {
+            "usage": {
+                "limit": "100",
+                "remaining": "100",
+                "resetTime": "2026-12-25T14:17:42.782898Z",
+            },
+            "limits": [{
+                "window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"},
+                "detail": {
+                    "limit": "100",
+                    "used": "57",
+                    "remaining": "43",
+                    "resetTime": "2026-12-24T04:17:42.782898Z",
+                },
+            }],
+            "usages": {
+                "limit_5h": {
+                    "used_ratio": 0.5658,
+                    "reset_time": "2026-12-24T04:17:42Z",
+                },
+                "limit_month_total": {
+                    "used_ratio": 0.7193,
+                    "reset_time": "2027-01-17T14:17:55Z",
+                },
+                "limit_month_code": {
+                    "used_ratio": 0.7073,
+                    "reset_time": "2027-01-17T14:17:55Z",
+                },
+            },
+        }
+        lines, quota, err = await self._run(body)
+        self.assertIsNone(err)
+        self.assertAlmostEqual(quota.five_hour.remaining_percent, 100.0 * (1 - 0.5658))
+        self.assertEqual(quota.five_hour.used_text, "57/100")
+        from datetime import datetime
+        self.assertAlmostEqual(
+            quota.five_hour.reset_epoch,
+            datetime.fromisoformat("2026-12-24T04:17:42+00:00").timestamp(),
+        )
+
+        # Long cycle is monthly; tighter of code (70.73%) and total (71.93%) is total.
+        self.assertEqual(quota.weekly.label, "monthly")
+        self.assertAlmostEqual(quota.weekly.remaining_percent, 100.0 * (1 - 0.7193))
+        self.assertAlmostEqual(
+            quota.weekly.reset_epoch,
+            datetime.fromisoformat("2027-01-17T14:17:55+00:00").timestamp(),
+        )
+        self.assertTrue(any("monthly (code)" in line for line in lines))
+        self.assertTrue(any("monthly (total)" in line for line in lines))
+        self.assertFalse(any("weekly" in line for line in lines))
+
+        payload = result_to_dict(UsageResult("kimi", "k", "m", True, quota=quota))
+        self.assertEqual(payload["weekly"]["label"], "monthly")
+        self.assertEqual(payload["monthly"], payload["weekly"])
+        self.assertAlmostEqual(payload["monthly"]["remaining_percent"], 28.1)
+
+        buf = io.StringIO()
+        with patch("flexgate.ui._TTY", False), contextlib.redirect_stdout(buf):
+            _print_usage_summary({"kimi": [UsageResult(
+                "kimi", "key #1 (k)", "m", True, quota=quota, index=0, masked_key="sk-***test"
+            )]}, "dhm", order=["kimi"])
+        out = buf.getvalue()
+        self.assertIn("monthly remaining", out)
+        self.assertNotIn("weekly remaining", out)
+
+    async def test_new_payload_tighter_code_cap_wins_and_exhaustion(self):
+        body = {
+            "usage": {"limit": "100", "remaining": "100", "resetTime": "2026-12-25T14:17:42Z"},
+            "usages": {
+                "limit_5h": {"used_ratio": 0.2, "reset_time": "2026-12-24T04:17:42Z"},
+                "limit_month_total": {"used_ratio": 0.5, "reset_time": "2027-01-17T14:17:55Z"},
+                "limit_month_code": {"used_ratio": 1.0, "reset_time": "2027-01-17T14:17:55Z"},
+            },
+        }
+        _, quota, err = await self._run(body)
+        self.assertIsNone(err)
+        self.assertEqual(quota.weekly.remaining_percent, 0.0)
+        self.assertEqual(quota.weekly.label, "monthly")
+        payload = result_to_dict(UsageResult("kimi", "k", "m", True, quota=quota))
+        self.assertEqual(payload["monthly"]["used_percent"], 100.0)
+
+    async def test_new_payload_five_hour_falls_back_to_limits_when_ratio_missing(self):
+        body = {
+            "usage": {"limit": "100", "remaining": "100", "resetTime": "2026-12-25T14:17:42Z"},
+            "limits": [{
+                "window": {"timeUnit": "TIME_UNIT_MINUTE", "duration": 300},
+                "detail": {"remaining": 80, "limit": 100, "resetTime": "2026-12-24T04:17:42Z"},
+            }],
+            "usages": {
+                "limit_month_total": {"used_ratio": 0.25, "reset_time": "2027-01-17T14:17:55Z"},
+            },
+        }
+        _, quota, err = await self._run(body)
+        self.assertIsNone(err)
+        self.assertAlmostEqual(quota.five_hour.remaining_percent, 80.0)
+        self.assertEqual(quota.five_hour.used_text, "20/100")
+        self.assertAlmostEqual(quota.weekly.remaining_percent, 75.0)
+        self.assertEqual(quota.weekly.label, "monthly")
 
 
 class OpenAIAdapterTests(unittest.IsolatedAsyncioTestCase):

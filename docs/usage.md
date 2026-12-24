@@ -20,7 +20,7 @@ OpenAI 普通推理 key）默认**不发起查询**（终端只打印一行说�
 | 平台 | 查询方式 | 说明 |
 |------|----------|------|
 | MiniMax（api.minimaxi.com / api.minimax.io） | `GET /v1/api/openplatform/coding_plan/remains`（Bearer 认证，复用 provider key） | 优先读取文本池 `general` 的五小时和周剩余百分比；兼容旧池 `MiniMax-M*`。仅有次数时按 `*_usage_count / *_total_count` 算剩余比例，已用次数为总数减剩余次数。 |
-| Kimi Code（api.kimi.com） | `GET {base}/v1/usages`（Bearer 认证，复用 provider key） | 未公开文档、与 Kimi Code CLI `/usage` 相同的接口，返回周配额、5 小时滚动窗口剩余量和并发上限 |
+| Kimi Code（api.kimi.com） | `GET {base}/v1/usages`（Bearer 认证，复用 provider key） | 未公开文档、与 Kimi Code CLI `/usage` 相同的接口。Kimi 已取消周限额：5 小时窗口读 `usages.limit_5h` 的 `used_ratio`/`reset_time`（计数文本取 `limits[]`），长周期窗口取 `limit_month_code`（Code 月度）与 `limit_month_total`（会员月度总额）中**剩余更少**者作为月度配额，摘要标签显示为 `monthly`（任一额度到顶都会限制使用）。仅无 `usages` 字段的旧版响应才把外层 `usage` 当周配额解析 |
 | GLM 个人版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit`（Authorization 直接带 key） | 未公开文档、但 z.ai 官方 coding 插件在用的接口，返回各窗口已用百分比与重置时间。z.ai 和智谱（bigmodel.cn）是同一账号体系，**两个端点都响应**此接口。仅对 GLM Coding Plan 个人订阅有效：按量付费 key 或团队 key 会返回"当前用户不存在coding plan"并退化为 probe（团队 key 需在条目上配 `organization`/`project`） |
 | GLM 团队版（api.z.ai / open.bigmodel.cn） | `GET /api/monitor/usage/quota/limit?type=2`，带 `bigmodel-organization`/`bigmodel-project` 头（取自 key 条目的 `organization`/`project` 字段） | 同一 monitor 接口的团队版变体，返回 5 小时/每周窗口的积分用量（绝对值 + 百分比 + 重置时间）；另查 `querySubscribeDetail` 显示套餐名与有效期。**两个端点都响应**；key 条目未配 `organization`/`project` 时按个人版 key 处理 |
 | USTC（api.llm.ustc.edu.cn，LiteLLM） | `GET /key/info`（Bearer 认证） | LiteLLM proxy 自带的 key 信息接口，返回 spend / max_budget / 限速等 |
@@ -99,7 +99,8 @@ Usage (timeout 15s per key)
 
 - **plan**：套餐名（GLM 个人版的 pro/max、GLM 团队版的套餐名、Kimi 的会员等级）；
   平台不提供时显示 `—`。
-- **5h / weekly 百分比**：带 `remaining`（剩余）标签的窗口百分比；
+- **5h / weekly 百分比**：带 `remaining`（剩余）标签的窗口百分比
+  （Kimi Code 因周限额已取消，第二列标签为 `monthly`，显示月度配额）；
   `flexgate usage --used` 换成带 `used` 标签的已用百分比（= 100 − 剩余），
   `--remain`（默认）与 `--used` 互斥。颜色始终按**剩余**量警示：
   剩余 ≤25% 黄色、≤10% 红色（`--used` 视图下即已用 ≥75% / ≥90%）。
@@ -115,8 +116,8 @@ Usage (timeout 15s per key)
 
 平台有时不返回某项数据（verbose 明细里显示 `?`）。统一摘要按如下处理：
 
-- **余额 `?` → `0%`**：平台没有报余额时按 0 计（如 Kimi 的
-  `weekly remaining ?/100`）；`--used` 视图下相应显示 `100%`。
+- **余额 `?` → `0%`**：平台没有报余额时按 0 计（如窗口配额字段缺失时）；
+  `--used` 视图下相应显示 `100%`。
 - **重置时间 `?` → `—`（无倒计时）**：平台没有返回重置时间通常表示
   窗口未激活、没有正在进行的计数（如 z.ai / 智谱 5h 窗口用量为 0 时）。
   JSON 输出中对应字段为 `null`。
@@ -132,10 +133,9 @@ Usage (timeout 15s per key)
 Usage (timeout 15s per key)
   kimi:
     ✓ key #1 (sk-k***66N6) [ywj]  Kimi Code usages API (unofficial)
-        plan: advanced
-        weekly remaining 63/100 (reset 08-28 22:17)
-        5h window remaining 74/100 (reset 08-23 14:17)
-        parallel limit: 30
+        5h window remaining 43/100 (reset 12-24 12:17)
+        monthly (code) remaining 29.27% (reset 01-17 22:17)
+        monthly (total) remaining 28.07% (reset 01-17 22:17)
   zhipu-team:
     ✓ key #2 (ddb6***oZoj) [zhangsiyi]  zhipu team quota API (unofficial)
         plan: 团队套餐高级版 (until 2026-10-14, auto-renew off)
@@ -196,6 +196,9 @@ Usage (timeout 15s per key)
   字段；它不表示预付费账户余额，`balance` 仍为 `null`。
 - 平台额外信息保留在 `window_hours`（如 5.0）和 `used`（已用/总量文本，
   如 `"264/35000 credits"` 或 `"37/100"`）。
+- 长周期窗口默认放在 `weekly`；当平台的长周期不是周配额时（如 Kimi 的月度
+  配额），该窗口带有 `"label": "monthly"`，并同时镜像到顶层 `monthly` 字段
+  （此时其他平台的 `monthly` 为 `null`），`weekly` 字段保留以兼容旧消费者。
 - `flexgate usage --json` 顶层另有 `"force"` 和 `"no_api_providers"` 字段：
   后者列出因无专用用量接口且未加 `--force` 而整体未查询的 provider 名
   （`--every` + `--json` 的 NDJSON 行里还含 `"every"`）。

@@ -12,7 +12,11 @@ queries it with the provider's own API key:
               *_remaining_percent fields instead)
 * Kimi Code → GET {base}/v1/usages
               (undocumented endpoint used by Kimi Code CLI's /usage;
-              returns weekly quota, 5-hour window and parallel limit)
+              returns 5-hour window and monthly code/total quotas under
+              ``usages``; weekly quota was removed by Kimi, so the monthly
+              window is normalized into the long-cycle ``weekly`` slot with
+              label ``"monthly"``; legacy weekly ``usage`` payloads are
+              still supported as a fallback)
 * GLM plans → z.ai (api.z.ai) and zhipu (open.bigmodel.cn) share one
               account system — the same keys work on both endpoints, so
               the adapter is picked per key entry:
@@ -100,12 +104,14 @@ FORCE_HINT = "recheck with: flexgate usage --force"
 
 @dataclass
 class WindowQuota:
-    """One quota window (5-hour or weekly), normalized across platforms.
+    """One quota window (5-hour, weekly or monthly), normalized across platforms.
 
     ``remaining_percent`` / ``reset_epoch`` stay None when the platform did
     not report them (displayed as 0% / "no countdown"; null in JSON).
     ``unlimited`` is True when the window has no cap (e.g. MiniMax
     ``current_weekly_status == 3`` or ``unlimited_weekly: true`` in config).
+    ``label`` overrides the long-cycle label in summaries when a platform's
+    long cycle is not weekly (Kimi monthly quotas set it to ``"monthly"``).
     """
 
     remaining_percent: float | None = None
@@ -113,6 +119,7 @@ class WindowQuota:
     window_hours: float | None = None  # e.g. 5.0 for a 5-hour window
     used_text: str | None = None  # used/total text, e.g. "1513/35000 credits"
     unlimited: bool = False
+    label: str | None = None
 
 
 @dataclass
@@ -632,6 +639,15 @@ async def _usage_openai(
     return lines, quota, None
 
 
+def _remaining_from_used_ratio(value) -> float | None:
+    """Kimi ``usages.*.used_ratio`` (0..1 used) → remaining percent (0..100)."""
+    try:
+        ratio = float(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, min(100.0, (1.0 - ratio) * 100.0))
+
+
 async def _usage_kimi(
     client: httpx.AsyncClient, provider: ProviderConfig, entry: ApiKey, timeout: float
 ) -> tuple[list[str], QuotaInfo | None, str | None]:
@@ -648,17 +664,9 @@ async def _usage_kimi(
     if level:
         quota.plan = str(level).removeprefix("LEVEL_").lower()
         lines.append(f"plan: {quota.plan}")
-    weekly = data.get("usage") or {}
-    if weekly.get("limit"):
-        lines.append(
-            f"weekly remaining {weekly.get('remaining', '?')}/{weekly['limit']} "
-            f"(reset {_fmt_iso(weekly.get('resetTime'))})"
-        )
-        quota.weekly = WindowQuota(
-            remaining_percent=_pct_from_counts(weekly.get("remaining"), weekly.get("limit")),
-            reset_epoch=_epoch_from_iso(weekly.get("resetTime")),
-            used_text=_used_text_from_remaining(weekly.get("remaining"), weekly.get("limit")),
-        )
+
+    usages = data.get("usages") if isinstance(data.get("usages"), dict) else {}
+    short_windows: list[tuple[float, dict]] = []
     for limit in data.get("limits", []):
         if not isinstance(limit, dict):
             continue
@@ -676,14 +684,71 @@ async def _usage_kimi(
             f"{label} window remaining {detail.get('remaining', '?')}/{detail.get('limit', '?')} "
             f"(reset {_fmt_iso(detail.get('resetTime'))})"
         )
-        # The short rolling window (5h) is the "five_hour" quota; longer or
-        # unknown windows stay in the raw lines only.
         if hours is not None and hours <= 12:
-            quota.five_hour = WindowQuota(
-                remaining_percent=_pct_from_counts(detail.get("remaining"), detail.get("limit")),
-                reset_epoch=_epoch_from_iso(detail.get("resetTime")),
-                window_hours=hours,
-                used_text=_used_text_from_remaining(detail.get("remaining"), detail.get("limit")),
+            short_windows.append((hours, detail))
+
+    limit_5h = usages.get("limit_5h")
+    five_from_ratio = _remaining_from_used_ratio(
+        limit_5h.get("used_ratio") if isinstance(limit_5h, dict) else None
+    )
+    if five_from_ratio is not None:
+        detail = short_windows[-1][1] if short_windows else {}
+        reset_iso = limit_5h.get("reset_time") or detail.get("resetTime")
+        five_rem_text = _used_text_from_remaining(detail.get("remaining"), detail.get("limit"))
+        quota.five_hour = WindowQuota(
+            remaining_percent=five_from_ratio,
+            reset_epoch=_epoch_from_iso(reset_iso),
+            window_hours=5.0,
+            used_text=five_rem_text,
+        )
+    elif short_windows:
+        hours, detail = short_windows[-1]
+        quota.five_hour = WindowQuota(
+            remaining_percent=_pct_from_counts(detail.get("remaining"), detail.get("limit")),
+            reset_epoch=_epoch_from_iso(detail.get("resetTime")),
+            window_hours=hours,
+            used_text=_used_text_from_remaining(detail.get("remaining"), detail.get("limit")),
+        )
+
+    monthly_candidates: list[WindowQuota] = []
+    for field_key, name in (("limit_month_code", "code"), ("limit_month_total", "total")):
+        item = usages.get(field_key)
+        if not isinstance(item, dict):
+            continue
+        rem_pct = _remaining_from_used_ratio(item.get("used_ratio"))
+        if rem_pct is None:
+            continue
+        reset_iso = item.get("reset_time")
+        monthly_candidates.append(WindowQuota(
+            remaining_percent=rem_pct,
+            reset_epoch=_epoch_from_iso(reset_iso),
+            label="monthly",
+        ))
+        lines.append(
+            f"monthly ({name}) remaining {rem_pct:.2f}% "
+            f"(reset {_fmt_iso(reset_iso)})"
+        )
+    if monthly_candidates:
+        # Either cap can throttle Kimi Code when reached; the tighter one
+        # governs long-cycle availability in the scheduler.
+        quota.weekly = min(
+            monthly_candidates,
+            key=lambda w: w.remaining_percent if w.remaining_percent is not None else 101.0,
+        )
+    elif not usages:
+        # Legacy response shape (no "usages" block): top-level "usage" was
+        # the weekly quota. New responses always carry "usages" and their
+        # top-level "usage" is no longer weekly — never map it to weekly.
+        weekly = data.get("usage") or {}
+        if weekly.get("limit"):
+            lines.insert(0, (
+                f"weekly remaining {weekly.get('remaining', '?')}/{weekly['limit']} "
+                f"(reset {_fmt_iso(weekly.get('resetTime'))})"
+            ))
+            quota.weekly = WindowQuota(
+                remaining_percent=_pct_from_counts(weekly.get("remaining"), weekly.get("limit")),
+                reset_epoch=_epoch_from_iso(weekly.get("resetTime")),
+                used_text=_used_text_from_remaining(weekly.get("remaining"), weekly.get("limit")),
             )
     parallel = (data.get("parallel") or {}).get("limit")
     if parallel:
@@ -1108,9 +1173,13 @@ def result_to_dict(result: UsageResult, *, verbose: bool = False, now: float | N
             out["used"] = wq.used_text
         if wq.unlimited:
             out["unlimited"] = True
+        if wq.label is not None:
+            out["label"] = wq.label
         return out
 
     quota = result.quota
+    long_cycle = window(quota.weekly) if quota else None
+    is_monthly = bool(quota and quota.weekly and quota.weekly.label == "monthly")
     payload: dict = {
         "index": result.index + 1,
         "key": result.masked_key,
@@ -1123,7 +1192,8 @@ def result_to_dict(result: UsageResult, *, verbose: bool = False, now: float | N
         "balance": quota.balance if quota else None,
         "summary": quota.summary if quota else None,
         "five_hour": window(quota.five_hour) if quota else None,
-        "weekly": window(quota.weekly) if quota else None,
+        "weekly": long_cycle,
+        "monthly": long_cycle if is_monthly else None,
     }
     if verbose:
         payload["raw_lines"] = list(result.lines)
