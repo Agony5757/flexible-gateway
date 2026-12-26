@@ -158,6 +158,26 @@ flexgate settings apply
 `~/.flexgate/config.yaml`），向匹配的上游发送真实请求。离线回归测试使用
 `python -m unittest discover -s tests`，不需要真实密钥。
 
+## 配置管理 Web UI（`/config`）
+
+网关内置一个单页配置管理界面，不需要额外服务或前端构建，随网关一起启动：
+
+```bash
+flexgate service start        # 或前台调试：flexgate run
+# 浏览器打开 http://127.0.0.1:8765/config（端口以 config.yaml 的 server.port 为准）
+```
+
+- **模型供应商**：卡片式添加 / 编辑 / 删除 provider（名称、Base URL、wire、API Keys、可用模型），每个模型可单独测试连通性；API Key 在页面中只显示打码值，不修改则原样保留
+- **从 cc-switch 导入（只读）**：读取本机 cc-switch 的 `~/.cc-switch/cc-switch.db`（可用 `FLEXGATE_CCSWITCH_DB` 覆盖路径；兼容旧版 `config.json` 与不同 SQLite schema，缺失列会按版本降级读取），把 Claude 供应商的 Base URL、API Key、`apiFormat`、默认档位模型映射和 `provider_endpoints` 预览后导入。导入的 provider 统一加 `ccs-` 前缀；已存在的手动 provider 不会被覆盖，之前导入但已在 Flexgate 手动修改过的 provider 也会跳过更新并提示冲突/已修改。每次导入/切换前自动在 `~/.flexgate/ccswitch-history/` 保存完整配置快照并记录来源 schema 版本、provider 列表和增删摘要；页面「导入历史与版本切换」可一键切换或回退到任意快照（当前未快照的手动修改也会先自动保存）
+- **模型路由**：默认是「档位快捷设置」——给 Fable / Opus / Sonnet / Haiku 各选一个供应商和模型即可，无需懂正则（正则规则由页面自动维护，互不重叠）；每个档位右侧「获取模型列表」可从供应商 `/v1/models` 拉取最新模型 ID，并自动附带 `[1M]` 后缀变体。正则编辑器收在「高级」折叠区，并会提示宽规则遮挡
+- **Claude Code**：查看当前 `~/.claude/settings.json` 关键项，编辑并一键写入 opus / sonnet / haiku 默认模型
+- **运行日志**：查看网关日志末尾
+- 右上角支持 **中文 / English** 语言切换和 **白天 / 夜间** 主题切换（偏好保存在浏览器 localStorage）
+- 保存时先用正常配置加载器校验，通过后自动备份 `config.yaml`（保留最近 5 份）并原子替换，约 2 秒热加载生效；校验失败不会改动线上配置
+- 页面仅面向本机（监听 127.0.0.1、无鉴权），不要将 `/config` 暴露到公网
+
+路由 `model` 支持 Claude Code 约定的 `[1M]` 后缀（如 `MiniMax-M4[1M]`）：发往 anthropic 协议上游前会剥离后缀并补上 `context-1m-2025-08-07` beta 头，与 Claude Code 自身行为一致。在 Web UI 保存配置时，还会把档位路由里是否带 `[1M]` 同步为 `~/.claude/settings.json` 对应档位模型名后的 `[1m]` 标记（含 `CLAUDE_CODE_SUBAGENT_MODEL` 等引用同一模型的 env），确保本地 Claude Code 按 1M 上下文窗口处理。
+
 ## 命令参考
 
 ### 服务管理（默认持久化模式）
