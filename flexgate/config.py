@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from flexgate.migrate import CURRENT_CONFIG_VERSION, detect_config_version
+from flexgate.private_files import private_opener
 
 FLEXGATE_HOME = os.path.expanduser("~/.flexgate")
 
@@ -51,13 +52,13 @@ class ApiKey:
     ``five_hour_weight`` records relative 5h capacity (e.g. 0.25 for a key
     with a small 5h bucket compared to peers) so the scheduler protects it.
     """
-    key: str
+    key: str = field(repr=False)
     note: str = ""
     organization: str = ""
     project: str = ""
     unlimited_weekly: bool | None = None
     five_hour_weight: float = 1.0
-    admin_key: str = ""
+    admin_key: str = field(default="", repr=False)
 
 
 PREFIX_STICKY_MODES = ("off", "weak", "strict")
@@ -308,7 +309,7 @@ def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
     if not isinstance(raw, list) or not raw:
         raise ValueError(f"Provider '{name}': 'api_keys' must be a non-empty list")
     keys: list[ApiKey] = []
-    for item in raw:
+    for index, item in enumerate(raw, 1):
         if isinstance(item, str):
             keys.append(ApiKey(key=item))
         elif isinstance(item, dict) and isinstance(item.get("key"), str):
@@ -316,17 +317,17 @@ def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
             project = str(item.get("project") or "")
             if bool(organization) != bool(project):
                 raise ValueError(
-                    f"Provider '{name}': api_keys entry '{item['key'][:4]}***' sets "
+                    f"Provider '{name}': api_keys entry #{index} sets "
                     f"only one of 'organization'/'project' — set both or neither"
                 )
             unlimited_raw = item.get("unlimited_weekly")
             if unlimited_raw is not None and not isinstance(unlimited_raw, bool):
                 raise ValueError(
-                    f"Provider '{name}': api_keys entry '{item['key'][:4]}***' "
+                    f"Provider '{name}': api_keys entry #{index} "
                     f"'unlimited_weekly' must be a boolean"
                 )
             weight = _parse_positive_float(
-                f"Provider '{name}': api_keys entry '{item['key'][:4]}***' five_hour_weight",
+                f"Provider '{name}': api_keys entry #{index} five_hour_weight",
                 item.get("five_hour_weight"),
                 1.0,
             )
@@ -628,7 +629,7 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
             })
         data["schedule"] = schedule_data
 
-    with open(path, "w") as f:
+    with open(path, "w", opener=private_opener) as f:
         yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
 

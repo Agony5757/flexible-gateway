@@ -35,6 +35,7 @@ from flexgate.config import (
 )
 from flexgate import __version__
 from flexgate.main import run_server
+from flexgate.private_files import private_opener
 from flexgate.ui import (
     FlexgateParser,
     bold as _bold,
@@ -536,20 +537,18 @@ def _print_usage(
     )
 
     print("\n" + _bold("Usage") + _dim(f" (timeout {timeout:g}s per key)"))
-    usage = run_usage_check(
-        config, timeout=timeout, force=force,
-        include_probe=include_probe, provider=provider, key_note=key_note,
-    )
-    duplicates = duplicate_providers(
-        config, provider=provider, key_note=key_note, include_probe=include_probe
-    )
+    filters = {
+        "provider": provider,
+        "key_note": key_note,
+        "include_probe": include_probe,
+    }
+    usage = run_usage_check(config, timeout=timeout, force=force, **filters)
+    duplicates = duplicate_providers(config, **filters)
     order = [name for name in config.providers if name in usage or name in duplicates]
     skipped = sum(1 for results in usage.values() for r in results if r.skipped)
     if skipped:
         print(_dim(f"  {skipped} key(s) skipped — last check failed ({FORCE_HINT})"))
-    no_api = no_api_providers(
-        config, provider=provider, key_note=key_note, include_probe=include_probe
-    )
+    no_api = no_api_providers(config, **filters)
     if no_api:
         print(_dim(
             f"  {len(no_api)} provider(s) without usage API skipped: "
@@ -693,7 +692,7 @@ def cmd_config_init(args: argparse.Namespace) -> None:
         else:
             print(_yellow(f"Config already exists: {config_path}"))
         return
-    with open(config_path, "w") as f:
+    with open(config_path, "x", opener=private_opener) as f:
         f.write(f"config_version: {CURRENT_CONFIG_VERSION}\n\n")
         f.write(DEFAULT_CONFIG_TEMPLATE)
     if _wants_json(args):

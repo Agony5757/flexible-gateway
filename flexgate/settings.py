@@ -14,7 +14,6 @@ from __future__ import annotations
 import glob
 import json
 import os
-import shutil
 from datetime import datetime
 
 from flexgate.config import (
@@ -24,6 +23,7 @@ from flexgate.config import (
     load_config,
     save_config,
 )
+from flexgate.private_files import private_backup, private_opener
 from flexgate.ui import bold, cyan, dim, err, green, yellow
 
 CLAUDE_DIR = os.path.expanduser("~/.claude")
@@ -256,21 +256,23 @@ def settings_apply(
     effective_token = auth_token or existing_env.get("ANTHROPIC_AUTH_TOKEN") or "gateway"
     new_settings = _build_new_settings(cfg, existing, effective_token)
     new_env = new_settings["env"]
-    env_report = {key: _mask_token(str(value)) if key == "ANTHROPIC_AUTH_TOKEN" else value
-                  for key, value in new_env.items()}
+    # Preserve unrelated environment variables on disk only.
+    env_report = {key: new_env[key] for key in _MANAGED_ENV_KEYS}
+    env_report["ANTHROPIC_AUTH_TOKEN"] = _mask_token(str(effective_token))
+
+    backup = None
+    existed = os.path.exists(settings_file)
+    if not dry_run:
+        os.makedirs(CLAUDE_DIR, exist_ok=True)
+        if existed:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_path = os.path.join(CLAUDE_DIR, f"settings.json.bak.{timestamp}")
+            backup = private_backup(settings_file, backup_path)
+        with open(settings_file, "w", opener=private_opener) as f:
+            json.dump(new_settings, f, indent=2)
+            f.write("\n")
 
     if as_json:
-        backup = None
-        existed = os.path.exists(settings_file)
-        if not dry_run:
-            os.makedirs(CLAUDE_DIR, exist_ok=True)
-            if existed:
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                backup = os.path.join(CLAUDE_DIR, f"settings.json.bak.{timestamp}")
-                shutil.copy2(settings_file, backup)
-            with open(settings_file, "w") as f:
-                json.dump(new_settings, f, indent=2)
-                f.write("\n")
         emit_json({
             "ok": True,
             "settings_file": settings_file,
@@ -283,23 +285,13 @@ def settings_apply(
 
     if dry_run:
         print(bold(f"settings apply (dry run) → {settings_file}"))
-        if not os.path.exists(settings_file):
+        if not existed:
             print(f"  {dim('file does not exist, would be created')}")
         _print_env_diff(existing_env, new_env)
         return {"settings_file": settings_file, "dry_run": True, "env": env_report}
 
-    os.makedirs(CLAUDE_DIR, exist_ok=True)
-    backup = None
-    if os.path.exists(settings_file):
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_path = os.path.join(CLAUDE_DIR, f"settings.json.bak.{timestamp}")
-        shutil.copy2(settings_file, backup_path)
-        backup = backup_path
-        print(f"Backup: {dim(backup_path)}")
-
-    with open(settings_file, "w") as f:
-        json.dump(new_settings, f, indent=2)
-        f.write("\n")
+    if backup:
+        print(f"Backup: {dim(backup)}")
 
     cs = cfg.claude_settings
     print(f"Applied: {bold(settings_file)}")

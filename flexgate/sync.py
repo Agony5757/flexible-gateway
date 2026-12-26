@@ -11,11 +11,11 @@ pull simply bootstraps the file).
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import time
 
 from flexgate.config import ensure_home_dir
+from flexgate.private_files import private_backup, private_opener
 from flexgate.ui import cyan, dim, err, ok, yellow
 
 DOC_NAME = "config.yaml"
@@ -102,7 +102,7 @@ def sync_push(config_path: str, dry_run: bool = False, as_json: bool = False) ->
 
 def _bootstrap_pull(client, app: str, config_path: str, remote_text: str, as_json: bool = False) -> dict:
     ensure_home_dir()
-    with open(config_path, "w", encoding="utf-8") as f:
+    with open(config_path, "x", encoding="utf-8", opener=private_opener) as f:
         f.write(remote_text)
     report = {"result": "bootstrapped", "backup": None}
     if as_json:
@@ -113,8 +113,8 @@ def _bootstrap_pull(client, app: str, config_path: str, remote_text: str, as_jso
 
 def _full_pull(client, app: str, config_path: str, remote_text: str, as_json: bool = False) -> dict:
     backup = f"{config_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
-    shutil.copy2(config_path, backup)
-    with open(config_path, "w", encoding="utf-8") as f:
+    backup = private_backup(config_path, backup)
+    with open(config_path, "w", encoding="utf-8", opener=private_opener) as f:
         f.write(remote_text)
     report = {"result": "replaced", "backup": backup}
     if as_json:

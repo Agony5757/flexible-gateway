@@ -3,6 +3,17 @@ __pycache__/
 uv.lock
 *.pid
 config.yaml
+config.yaml.bak*
+config.yaml.tmp-*
+config.yaml.local
+.flexgate/
+.env
+.env.*
+!.env.example
+!.env.template
+settings.json.bak.*
+flexgate_mock_capture*.json
+.test-mock/*.jsonl
 .github/copilot-instructions.md
 dist/
 .venv/

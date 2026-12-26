@@ -149,6 +149,15 @@ flexgate service install
 flexgate settings apply
 ```
 
+请把真实密钥留在本机配置中。配置文件、备份和测试抓包都可能包含敏感信息，
+不要提交到仓库。Flexgate 在 Linux 和 macOS 上写入配置及备份时将权限设为
+`0600`，已有的旧备份需要单独检查。`settings apply --json` 只报告 Flexgate
+管理的环境变量，并遮盖认证令牌。
+
+手动运行 `test_multimodal.py` 会使用 `FLEXGATE_CONFIG` 指定的配置（默认
+`~/.flexgate/config.yaml`），向匹配的上游发送真实请求。离线回归测试使用
+`python -m unittest discover -s tests`，不需要真实密钥。
+
 ## 命令参考
 
 ### 服务管理（默认持久化模式）

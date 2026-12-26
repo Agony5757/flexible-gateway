@@ -13,10 +13,11 @@ them (with a timestamped backup) via :func:`migrate_config_file`.
 from __future__ import annotations
 
 import os
-import shutil
 import time
 from dataclasses import dataclass, field
 from typing import Callable
+
+from flexgate.private_files import private_backup, private_opener
 
 CURRENT_CONFIG_VERSION = 9
 
@@ -221,8 +222,7 @@ def migrate_config_file(path: str, *, backup: bool = True) -> MigrationResult:
 
     if backup:
         backup_path = f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
-        shutil.copy2(path, backup_path)
-        result.backup_path = backup_path
+        result.backup_path = private_backup(path, backup_path)
 
     # Keep config_version at the top for readability.
     out = {"config_version": data.pop("config_version")}
@@ -231,7 +231,7 @@ def migrate_config_file(path: str, *, backup: bool = True) -> MigrationResult:
     import yaml
 
     tmp_path = f"{path}.tmp-{os.getpid()}"
-    with open(tmp_path, "w") as f:
+    with open(tmp_path, "x", opener=private_opener) as f:
         yaml.dump(out, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
     os.replace(tmp_path, path)
 
